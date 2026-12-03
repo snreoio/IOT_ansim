@@ -158,7 +158,7 @@ export default function SafetyMap() {
     <div className="relative h-dvh w-full">
       <div ref={mapEl} className="h-full w-full" />
 
-      <aside className="absolute left-3 top-3 z-10 w-72 rounded-xl bg-white/95 p-4 text-sm shadow-lg">
+      <aside className="absolute left-3 top-3 z-10 w-72 rounded-xl bg-white/95 p-4 text-sm text-gray-900 shadow-lg">
         <h1 className="text-lg font-bold">안심길</h1>
         <p className="mt-1 text-gray-500">지도를 클릭하면 그 지점의 안전점수를 보여줘요</p>
 
