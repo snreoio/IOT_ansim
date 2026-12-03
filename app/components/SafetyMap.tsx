@@ -1,7 +1,9 @@
 'use client';
 
-// 카카오맵 위에 안전 인프라(CCTV·보안등·비상벨·파출소)를 점으로 그리고,
-// 지도를 클릭하면 그 지점의 안전점수를 /api/safety/score 에서 받아 패널에 보여준다.
+// 카카오맵 위에서 두 가지 기능을 제공한다.
+//   길 찾기 : 내 위치 → 목적지(검색 또는 지도 클릭) 도보 경로를 여러 개 그리고 경로별 안전점수로 비교
+//   지점 점수 : 지도를 클릭한 지점의 안전점수
+// 지도를 확대하면 CCTV·보안등·비상벨·파출소 위치를 점으로 함께 보여준다.
 import { useEffect, useRef, useState } from 'react';
 
 /* eslint-disable @typescript-eslint/no-explicit-any -- 카카오맵 SDK 는 타입 정의가 없음 */
@@ -11,8 +13,11 @@ declare global {
   }
 }
 
+type LatLng = { lat: number; lng: number };
+type Place = LatLng & { label: string };
 type InfraSummary = { count: number; nearestDistance: number | null };
 type Factor = { penalty: number; available: boolean; note: string };
+type Realtime = { night: Factor; people: Factor; quiet: Factor; weather: Factor; totalPenalty: number };
 type ScoreResult = {
   score: number; // 최종 = 고정 - 실시간 감점
   staticScore: number;
@@ -22,8 +27,23 @@ type ScoreResult = {
   bellBonus: number;
   policeBonus: number;
   crimePenalty: number;
-  realtime: { night: Factor; people: Factor; quiet: Factor; weather: Factor; totalPenalty: number };
+  realtime: Realtime;
 };
+type RouteResult = {
+  coords: [number, number][];
+  distance: number;
+  minutes: number;
+  extraDistance: number;
+  isShortest: boolean;
+  staticScore: number;
+  gapPenalty: number;
+  score: number;
+  realtime: Realtime;
+  gapMeters: number;
+  weakest: LatLng & { score: number };
+  along: { cctv: number; securityLight: number; safetyBell: number };
+};
+type SearchHit = Place & { address: string };
 
 // 시연용 시각 선택: 지금 / 오늘 밤 11시 30분 (한국 시간)
 type TimeMode = 'now' | 'tonight';
@@ -44,14 +64,21 @@ const LAYER_STYLE = {
 } as const;
 type LayerKey = keyof typeof LAYER_STYLE;
 
-const SEOUL_CITY_HALL = { lat: 37.5663, lng: 126.9779 };
+// 경로 색: 점수 순위대로 (1등 = 초록)
+const ROUTE_COLORS = ['#16a34a', '#2563eb', '#9333ea', '#ea580c'];
+
+const KAKAO_KEY = process.env.NEXT_PUBLIC_KAKAO_MAP_JS_KEY;
+const SEOUL_CITY_HALL: Place ={ lat: 37.5663, lng: 126.9779, label: '서울시청' };
+const SEOUL_BOX = { minLat: 37.41, maxLat: 37.72, minLng: 126.76, maxLng: 127.19 };
+const inSeoul = (p: LatLng) =>
+  p.lat >= SEOUL_BOX.minLat && p.lat <= SEOUL_BOX.maxLat && p.lng >= SEOUL_BOX.minLng && p.lng <= SEOUL_BOX.maxLng;
 const SHOW_LAYERS_MAX_LEVEL = 4; // 카카오맵 레벨이 작을수록 확대. 4 이하(약 250m 축척)에서만 점을 그림
 
 function loadKakaoSdk(appKey: string): Promise<void> {
   return new Promise((resolve, reject) => {
     if (window.kakao?.maps) return window.kakao.maps.load(() => resolve());
     const script = document.createElement('script');
-    script.src = `https://dapi.kakao.com/v2/maps/sdk.js?appkey=${appKey}&autoload=false`;
+    script.src = `https://dapi.kakao.com/v2/maps/sdk.js?appkey=${appKey}&autoload=false&libraries=services`;
     script.onload = () => window.kakao.maps.load(() => resolve());
     script.onerror = () => reject(new Error('카카오맵 SDK 를 불러오지 못했습니다'));
     document.head.appendChild(script);
@@ -65,27 +92,70 @@ function scoreColor(score: number) {
   return 'text-red-600';
 }
 
+const km = (m: number) => (m >= 1000 ? `${(m / 1000).toFixed(2)}km` : `${m}m`);
+
+// 지도 위 출발·도착 표시 (CustomOverlay 에 넣을 HTML)
+function pinHtml(text: string, color: string) {
+  return `<div style="transform:translateY(-50%);background:${color};color:#fff;font-size:12px;font-weight:700;padding:3px 8px;border-radius:9999px;border:2px solid #fff;box-shadow:0 1px 4px rgba(0,0,0,.35);white-space:nowrap">${text}</div>`;
+}
+
 export default function SafetyMap() {
   const mapEl = useRef<HTMLDivElement>(null);
   const mapRef = useRef<any>(null);
   const layerShapes = useRef<any[]>([]);
+  const routeShapes = useRef<any[]>([]);
   const pickMarker = useRef<any>(null);
-  const [error, setError] = useState<string | null>(null);
+  const originPin = useRef<any>(null);
+  const destPin = useRef<any>(null);
+  const ignoreMapClickUntil = useRef(0);
+  const onMapClick = useRef<(p: LatLng) => void>(() => {});
+
+  const [error, setError] = useState<string | null>(KAKAO_KEY ? null : 'NEXT_PUBLIC_KAKAO_MAP_JS_KEY 가 설정되지 않았습니다');
+  const [ready, setReady] = useState(false);
   const [hint, setHint] = useState('지도를 확대하면 CCTV·보안등·비상벨 위치가 보여요');
-  const [picked, setPicked] = useState<{ lat: number; lng: number } | null>(null);
-  const [result, setResult] = useState<ScoreResult | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [mode, setMode] = useState<'route' | 'point'>('route');
   const [timeMode, setTimeMode] = useState<TimeMode>('now');
+
+  // 지점 점수: 응답을 요청 키와 함께 저장 → 키가 다르면 "계산 중"
+  const [picked, setPicked] = useState<LatLng>(SEOUL_CITY_HALL);
+  const scoreKey = mode === 'point' ? `${picked.lat},${picked.lng}|${timeMode}` : null;
+  const [scoreRes, setScoreRes] = useState<{ key: string; result: ScoreResult | null } | null>(null);
+  const result = scoreRes?.key === scoreKey ? scoreRes.result : null;
+  const loading = scoreKey !== null && scoreRes?.key !== scoreKey;
+
+  // 길 찾기
+  const [origin, setOrigin] = useState<Place | null>(null);
+  const [originNote, setOriginNote] = useState<string | null>(null);
+  const [dest, setDest] = useState<Place | null>(null);
+  const [pickTarget, setPickTarget] = useState<'origin' | 'dest'>('dest');
+  const [query, setQuery] = useState('');
+  const [hits, setHits] = useState<SearchHit[] | null>(null);
+  const [selected, setSelected] = useState(0);
+  const routeKey =
+    origin && dest && mode === 'route' ? `${origin.lat},${origin.lng}|${dest.lat},${dest.lng}|${timeMode}` : null;
+  const [routeRes, setRouteRes] = useState<{ key: string; routes: RouteResult[] | null; error: string | null } | null>(null);
+  const routes = routeRes?.key === routeKey ? routeRes.routes : null;
+  const routeError = routeRes?.key === routeKey ? routeRes.error : null;
+  const routeLoading = routeKey !== null && routeRes?.key !== routeKey;
+
+  // 지도 클릭은 지금 모드에 따라 다르게 처리 (리스너는 한 번만 등록하므로 ref 로 최신 함수를 부름)
+  onMapClick.current = (p) => {
+    if (mode === 'point') return setPicked(p);
+    const place = { ...p, label: '지도에서 고른 곳' };
+    if (pickTarget === 'origin') {
+      setOrigin(place);
+      setOriginNote(null);
+      setPickTarget('dest');
+    } else {
+      setDest(place);
+    }
+  };
 
   // 1) 지도 만들기
   useEffect(() => {
-    const appKey = process.env.NEXT_PUBLIC_KAKAO_MAP_JS_KEY;
-    if (!appKey) {
-      setError('NEXT_PUBLIC_KAKAO_MAP_JS_KEY 가 설정되지 않았습니다');
-      return;
-    }
+    if (!KAKAO_KEY) return;
     let cancelled = false;
-    loadKakaoSdk(appKey)
+    loadKakaoSdk(KAKAO_KEY)
       .then(() => {
         if (cancelled || !mapEl.current) return;
         const { maps } = window.kakao;
@@ -95,11 +165,14 @@ export default function SafetyMap() {
         });
         mapRef.current = map;
         maps.event.addListener(map, 'idle', () => drawLayers(map));
-        maps.event.addListener(map, 'click', (e: any) =>
-          setPicked({ lat: e.latLng.getLat(), lng: e.latLng.getLng() }),
-        );
+        maps.event.addListener(map, 'click', (e: any) => {
+          // 경로 선을 누른 클릭이 지도 클릭으로도 들어오는 것을 막음
+          if (Date.now() < ignoreMapClickUntil.current) return;
+          onMapClick.current({ lat: e.latLng.getLat(), lng: e.latLng.getLng() });
+        });
         drawLayers(map);
-        setPicked(SEOUL_CITY_HALL);
+        setReady(true);
+        locateMe();
       })
       .catch((e) => setError(e.message));
     return () => {
@@ -147,37 +220,193 @@ export default function SafetyMap() {
     );
   }
 
-  // 3) 선택한 지점의 안전점수 받기
-  useEffect(() => {
-    if (!picked || !mapRef.current) return;
-    const { maps } = window.kakao;
-    const pos = new maps.LatLng(picked.lat, picked.lng);
-    if (!pickMarker.current) pickMarker.current = new maps.Marker({ map: mapRef.current });
-    pickMarker.current.setPosition(pos);
+  // 3) 내 위치 → 출발지. 권한이 없거나 서울 밖이면 서울시청으로 대신함
+  function locateMe() {
+    const fallback = (note: string) => {
+      setOrigin(SEOUL_CITY_HALL);
+      setOriginNote(note);
+    };
+    if (!navigator.geolocation) return fallback('이 브라우저는 위치 정보를 지원하지 않아 서울시청을 출발지로 둘게요');
+    setOriginNote('내 위치를 찾는 중…');
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        const here = { lat: pos.coords.latitude, lng: pos.coords.longitude, label: '내 위치' };
+        if (!inSeoul(here)) return fallback('현재 위치가 서울 밖이라(안전 데이터는 서울만 있음) 서울시청을 출발지로 둘게요');
+        setOrigin(here);
+        setOriginNote(null);
+      },
+      () => fallback('위치 권한이 없어 서울시청을 출발지로 둘게요'),
+      { enableHighAccuracy: true, timeout: 8000, maximumAge: 60_000 },
+    );
+  }
 
+  // 4) 출발·도착 표시
+  useEffect(() => {
+    if (!ready) return;
+    const { maps } = window.kakao;
+    const map = mapRef.current;
+    const place = (ref: { current: any }, p: Place | null, text: string, color: string) => {
+      if (!p || mode !== 'route') return ref.current?.setMap(null);
+      if (!ref.current) ref.current = new maps.CustomOverlay({ content: pinHtml(text, color), yAnchor: 1, zIndex: 10 });
+      ref.current.setPosition(new maps.LatLng(p.lat, p.lng));
+      ref.current.setMap(map);
+    };
+    place(originPin, origin, '출발', '#111827');
+    place(destPin, dest, '도착', '#dc2626');
+    if (mode === 'route' && origin && !dest) map.panTo(new maps.LatLng(origin.lat, origin.lng));
+  }, [ready, origin, dest, mode]);
+
+  // 5) 출발·도착이 정해지면 경로 받기
+  useEffect(() => {
+    if (!routeKey) return;
+    const [from, to, time] = routeKey.split('|');
     let cancelled = false;
-    setLoading(true);
-    const at = timeMode === 'tonight' ? `&at=${encodeURIComponent(tonightIso())}` : '';
-    fetch(`/api/safety/score?lat=${picked.lat}&lng=${picked.lng}${at}`)
-      .then((r) => r.json())
-      .then((json) => !cancelled && setResult(json))
-      .finally(() => !cancelled && setLoading(false));
+    const at = time === 'tonight' ? `&at=${encodeURIComponent(tonightIso())}` : '';
+    fetch(`/api/route?from=${from}&to=${to}${at}`)
+      .then(async (r) => {
+        const json = await r.json();
+        if (!r.ok) throw new Error(json.error ?? '경로를 받지 못했어요');
+        if (cancelled) return;
+        setRouteRes({ key: routeKey, routes: json.routes, error: null });
+        setSelected(0);
+      })
+      .catch((e) => !cancelled && setRouteRes({ key: routeKey, routes: null, error: e.message }));
     return () => {
       cancelled = true;
     };
-  }, [picked, timeMode]);
+  }, [routeKey]);
+
+  // 6) 경로 선 그리기 (고른 경로를 맨 위에 굵게)
+  useEffect(() => {
+    if (!ready) return;
+    const { maps } = window.kakao;
+    const map = mapRef.current;
+    routeShapes.current.forEach((s) => s.setMap(null));
+    routeShapes.current = [];
+    if (!routes || mode !== 'route') return;
+
+    const order = routes.map((_, i) => i).filter((i) => i !== selected).concat(selected);
+    for (const i of order) {
+      const path = routes[i].coords.map(([lat, lng]) => new maps.LatLng(lat, lng));
+      const on = i === selected;
+      if (on) {
+        const outline = new maps.Polyline({ path, strokeWeight: 11, strokeColor: '#ffffff', strokeOpacity: 0.95, zIndex: 3 });
+        outline.setMap(map);
+        routeShapes.current.push(outline);
+      }
+      const line = new maps.Polyline({
+        path,
+        strokeWeight: on ? 7 : 5,
+        strokeColor: ROUTE_COLORS[i % ROUTE_COLORS.length],
+        strokeOpacity: on ? 1 : 0.55,
+        strokeStyle: on ? 'solid' : 'shortdash',
+        zIndex: on ? 4 : 2,
+      });
+      maps.event.addListener(line, 'click', () => {
+        ignoreMapClickUntil.current = Date.now() + 300;
+        setSelected(i);
+      });
+      line.setMap(map);
+      routeShapes.current.push(line);
+    }
+    // 고른 경로의 가장 취약한 지점
+    const w = routes[selected].weakest;
+    const weak = new maps.CustomOverlay({
+      position: new maps.LatLng(w.lat, w.lng),
+      content: `<div style="transform:translateY(-50%);background:#fff;color:#b91c1c;font-size:11px;font-weight:700;padding:2px 6px;border-radius:6px;border:1.5px solid #b91c1c;white-space:nowrap">취약 ${w.score}점</div>`,
+      yAnchor: 1,
+      zIndex: 5,
+    });
+    weak.setMap(map);
+    routeShapes.current.push(weak);
+  }, [ready, routes, selected, mode]);
+
+  // 새 경로를 받으면 전체가 보이게 (왼쪽 패널만큼 여백)
+  useEffect(() => {
+    if (!ready || !routes || !origin || !dest) return;
+    const { maps } = window.kakao;
+    const bounds = new maps.LatLngBounds();
+    routes.forEach((r) => r.coords.forEach(([lat, lng]) => bounds.extend(new maps.LatLng(lat, lng))));
+    const wide = window.innerWidth >= 640;
+    mapRef.current.setBounds(bounds, 40, 40, wide ? 40 : 260, wide ? 360 : 40);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 경로가 새로 왔을 때만 맞춤
+  }, [ready, routes]);
+
+  // 7) 지점 점수 모드: 고른 지점 표시와 점수 받기
+  useEffect(() => {
+    if (!ready) return;
+    const { maps } = window.kakao;
+    if (mode !== 'point') return pickMarker.current?.setMap(null);
+    if (!pickMarker.current) pickMarker.current = new maps.Marker();
+    pickMarker.current.setPosition(new maps.LatLng(picked.lat, picked.lng));
+    pickMarker.current.setMap(mapRef.current);
+  }, [ready, picked, mode]);
+
+  useEffect(() => {
+    if (!scoreKey) return;
+    let cancelled = false;
+    const at = timeMode === 'tonight' ? `&at=${encodeURIComponent(tonightIso())}` : '';
+    fetch(`/api/safety/score?lat=${picked.lat}&lng=${picked.lng}${at}`)
+      .then((r) => r.json())
+      .then((json) => !cancelled && setScoreRes({ key: scoreKey, result: json }))
+      .catch(() => !cancelled && setScoreRes({ key: scoreKey, result: null }));
+    return () => {
+      cancelled = true;
+    };
+    // scoreKey 가 picked·timeMode 를 모두 담고 있음
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [scoreKey]);
+
+  // 8) 목적지 검색 (카카오 장소 검색, 출발지 근처 우선)
+  function search(e: React.FormEvent) {
+    e.preventDefault();
+    const q = query.trim();
+    if (!q || !ready) return;
+    const { maps } = window.kakao;
+    const places = new maps.services.Places();
+    const near = origin ?? SEOUL_CITY_HALL;
+    places.keywordSearch(
+      q,
+      (data: any[], status: string) => {
+        if (status !== maps.services.Status.OK) return setHits([]);
+        setHits(
+          data.slice(0, 6).map((d) => ({
+            lat: Number(d.y),
+            lng: Number(d.x),
+            label: d.place_name,
+            address: d.road_address_name || d.address_name,
+          })),
+        );
+      },
+      { location: new maps.LatLng(near.lat, near.lng) },
+    );
+  }
 
   if (error) {
     return <div className="p-6 text-red-600">지도 오류: {error}</div>;
   }
 
+  const route = routes?.[selected];
+
   return (
     <div className="relative h-dvh w-full">
       <div ref={mapEl} className="h-full w-full" />
 
-      <aside className="absolute left-3 top-3 z-10 w-72 rounded-xl bg-white/95 p-4 text-sm text-gray-900 shadow-lg">
-        <h1 className="text-lg font-bold">안심길</h1>
-        <p className="mt-1 text-gray-500">지도를 클릭하면 그 지점의 안전점수를 보여줘요</p>
+      <aside className="absolute inset-x-3 bottom-3 z-10 max-h-[55dvh] overflow-y-auto rounded-xl bg-white/95 p-4 text-sm text-gray-900 shadow-lg sm:inset-x-auto sm:bottom-auto sm:left-3 sm:top-3 sm:max-h-[calc(100dvh-1.5rem)] sm:w-80">
+        <div className="flex items-baseline justify-between">
+          <h1 className="text-lg font-bold">안심길</h1>
+          <div className="flex gap-1 rounded-lg bg-gray-100 p-1 text-xs">
+            {(['route', 'point'] as const).map((m) => (
+              <button
+                key={m}
+                onClick={() => setMode(m)}
+                className={`rounded-md px-2 py-1 ${mode === m ? 'bg-white font-semibold shadow' : 'text-gray-500'}`}
+              >
+                {m === 'route' ? '길 찾기' : '지점 점수'}
+              </button>
+            ))}
+          </div>
+        </div>
 
         <div className="mt-3 flex gap-1 rounded-lg bg-gray-100 p-1 text-xs">
           {(['now', 'tonight'] as const).map((m) => (
@@ -191,44 +420,139 @@ export default function SafetyMap() {
           ))}
         </div>
 
-        {loading && <p className="mt-4 text-gray-400">계산 중…</p>}
-        {!loading && result?.realtime && (
-          <div className="mt-4 space-y-3">
-            <p className={`text-4xl font-bold ${scoreColor(result.score)}`}>
-              {result.score}
-              <span className="text-base font-normal text-gray-400"> / 100</span>
-            </p>
+        {mode === 'route' ? (
+          <>
+            {/* 출발 */}
+            <div className="mt-3 space-y-2">
+              <div className="flex items-center gap-2">
+                <span className="w-8 shrink-0 text-xs font-semibold text-gray-500">출발</span>
+                <span className="flex-1 truncate">{origin?.label ?? '—'}</span>
+                <button onClick={locateMe} className="rounded border px-1.5 py-0.5 text-xs hover:bg-gray-50">
+                  내 위치
+                </button>
+                <button
+                  onClick={() => setPickTarget(pickTarget === 'origin' ? 'dest' : 'origin')}
+                  className={`rounded border px-1.5 py-0.5 text-xs ${pickTarget === 'origin' ? 'border-gray-900 bg-gray-900 text-white' : 'hover:bg-gray-50'}`}
+                >
+                  지도에서
+                </button>
+              </div>
+              {originNote && <p className="text-xs text-gray-400">{originNote}</p>}
+              {pickTarget === 'origin' && <p className="text-xs text-blue-600">지도를 눌러 출발지를 고르세요</p>}
 
-            <section>
-              <h2 className="font-semibold">고정 인프라 {result.staticScore}점</h2>
-              <ul className="mt-1 space-y-0.5 text-gray-700">
-                <li>CCTV {result.summary.cctv.count}곳 (150m) · +{result.cctvBonus.toFixed(1)}</li>
-                <li>보안등 {result.summary.securityLight.count}곳 (100m) · +{result.lightBonus.toFixed(1)}</li>
-                <li>비상벨 {result.summary.safetyBell.count}곳 (100m) · +{result.bellBonus.toFixed(1)}</li>
-                <li>파출소 {result.summary.police.count}곳 (400m) · +{result.policeBonus.toFixed(1)}</li>
-              </ul>
-            </section>
-
-            <section>
-              <h2 className="font-semibold">실시간 감점 −{result.realtime.totalPenalty.toFixed(1)}</h2>
-              <ul className="mt-1 space-y-1 text-gray-700">
-                {REALTIME_ROWS.map(({ key, label }) => {
-                  const f = result.realtime[key];
-                  return (
-                    <li key={key}>
-                      <div className="flex justify-between">
-                        <span>{label}</span>
-                        <span className={f.penalty > 0 ? 'text-red-600' : 'text-gray-400'}>
-                          {f.available ? `−${f.penalty.toFixed(1)}` : '자료 없음'}
-                        </span>
-                      </div>
-                      <p className="text-xs text-gray-400">{f.note}</p>
+              {/* 도착 */}
+              <div className="flex items-center gap-2">
+                <span className="w-8 shrink-0 text-xs font-semibold text-gray-500">도착</span>
+                <span className="flex-1 truncate">{dest?.label ?? '지도를 누르거나 검색하세요'}</span>
+              </div>
+              <form onSubmit={search} className="flex gap-1">
+                <input
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder="목적지 검색 (예: 망원역, 우리집 근처 편의점)"
+                  className="min-w-0 flex-1 rounded border px-2 py-1 text-sm"
+                />
+                <button className="rounded bg-gray-900 px-2 py-1 text-xs text-white">검색</button>
+              </form>
+              {hits && (
+                <ul className="divide-y rounded border text-xs">
+                  {hits.length === 0 && <li className="p-2 text-gray-400">검색 결과가 없어요</li>}
+                  {hits.map((h) => (
+                    <li key={`${h.lat},${h.lng},${h.label}`}>
+                      <button
+                        className="w-full p-2 text-left hover:bg-gray-50"
+                        onClick={() => {
+                          setDest(h);
+                          setHits(null);
+                          setQuery('');
+                        }}
+                      >
+                        <span className="font-medium">{h.label}</span>
+                        <span className="block text-gray-400">{h.address}</span>
+                      </button>
                     </li>
-                  );
-                })}
-              </ul>
-            </section>
-          </div>
+                  ))}
+                </ul>
+              )}
+            </div>
+
+            {routeLoading && <p className="mt-4 text-gray-400">경로를 찾고 경로마다 안전점수를 계산하는 중…</p>}
+            {routeError && <p className="mt-4 text-red-600">{routeError}</p>}
+            {routes && (
+              <div className="mt-4 space-y-2">
+                <p className="text-xs text-gray-500">
+                  {routes.length > 1
+                    ? '최단 경로보다 20% 넘게 돌아가는 길은 빼고, 안전점수 높은 순으로 보여줘요'
+                    : '다른 길은 최단 경로보다 20% 넘게 돌아가거나 거의 같은 길이라 하나만 보여줘요'}
+                </p>
+                {routes.map((r, i) => (
+                  <button
+                    key={i}
+                    onClick={() => setSelected(i)}
+                    className={`w-full rounded-lg border p-2 text-left ${i === selected ? 'border-gray-900 bg-gray-50' : 'hover:bg-gray-50'}`}
+                  >
+                    <div className="flex items-center gap-2">
+                      <span className="h-3 w-3 shrink-0 rounded-full" style={{ background: ROUTE_COLORS[i % ROUTE_COLORS.length] }} />
+                      <span className={`text-xl font-bold ${scoreColor(r.score)}`}>{r.score}</span>
+                      <span className="text-xs text-gray-400">점</span>
+                      {i === 0 && <span className="rounded bg-green-100 px-1.5 text-xs font-semibold text-green-700">추천</span>}
+                      {r.isShortest && <span className="rounded bg-gray-200 px-1.5 text-xs text-gray-700">최단</span>}
+                      <span className="ml-auto text-right text-xs text-gray-600">
+                        {km(r.distance)} · {r.minutes}분
+                        {r.extraDistance > 0 && <span className="block text-gray-400">+{r.extraDistance}m</span>}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-xs text-gray-500">
+                      경로 50m 안 CCTV {r.along.cctv} · 보안등 {r.along.securityLight} · 비상벨 {r.along.safetyBell}
+                    </p>
+                    <p className="text-xs text-gray-500">
+                      감시 공백 {r.gapMeters}m · 가장 취약한 지점 {r.weakest.score}점
+                    </p>
+                  </button>
+                ))}
+
+                {route && (
+                  <section className="rounded-lg bg-gray-50 p-2 text-xs text-gray-700">
+                    <h2 className="font-semibold text-gray-900">점수 계산</h2>
+                    <div className="mt-1 flex justify-between">
+                      <span>경로 지점 평균 (CCTV·보안등·비상벨·파출소)</span>
+                      <span>{route.staticScore.toFixed(1)}</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span>감시 공백 ({route.gapMeters}m)</span>
+                      <span className={route.gapPenalty > 0 ? 'text-red-600' : 'text-gray-400'}>−{route.gapPenalty.toFixed(1)}</span>
+                    </div>
+                    <RealtimeList realtime={route.realtime} />
+                  </section>
+                )}
+              </div>
+            )}
+          </>
+        ) : (
+          <>
+            <p className="mt-3 text-gray-500">지도를 클릭하면 그 지점의 안전점수를 보여줘요</p>
+            {loading && <p className="mt-4 text-gray-400">계산 중…</p>}
+            {!loading && result?.realtime && (
+              <div className="mt-4 space-y-3">
+                <p className={`text-4xl font-bold ${scoreColor(result.score)}`}>
+                  {result.score}
+                  <span className="text-base font-normal text-gray-400"> / 100</span>
+                </p>
+                <section>
+                  <h2 className="font-semibold">고정 인프라 {result.staticScore}점</h2>
+                  <ul className="mt-1 space-y-0.5 text-gray-700">
+                    <li>CCTV {result.summary.cctv.count}곳 (150m) · +{result.cctvBonus.toFixed(1)}</li>
+                    <li>보안등 {result.summary.securityLight.count}곳 (100m) · +{result.lightBonus.toFixed(1)}</li>
+                    <li>비상벨 {result.summary.safetyBell.count}곳 (100m) · +{result.bellBonus.toFixed(1)}</li>
+                    <li>파출소 {result.summary.police.count}곳 (400m) · +{result.policeBonus.toFixed(1)}</li>
+                  </ul>
+                </section>
+                <section className="text-gray-700">
+                  <RealtimeList realtime={result.realtime} />
+                </section>
+              </div>
+            )}
+          </>
         )}
 
         <div className="mt-4 flex flex-wrap gap-2 border-t pt-3 text-xs text-gray-600">
@@ -242,5 +566,29 @@ export default function SafetyMap() {
         <p className="mt-2 text-xs text-gray-400">{hint}</p>
       </aside>
     </div>
+  );
+}
+
+function RealtimeList({ realtime }: { realtime: Realtime }) {
+  return (
+    <>
+      <h3 className="mt-2 font-semibold text-gray-900">실시간 감점 −{realtime.totalPenalty.toFixed(1)}</h3>
+      <ul className="mt-1 space-y-1">
+        {REALTIME_ROWS.map(({ key, label }) => {
+          const f = realtime[key];
+          return (
+            <li key={key}>
+              <div className="flex justify-between">
+                <span>{label}</span>
+                <span className={f.penalty > 0 ? 'text-red-600' : 'text-gray-400'}>
+                  {f.available ? `−${f.penalty.toFixed(1)}` : '자료 없음'}
+                </span>
+              </div>
+              <p className="text-xs text-gray-400">{f.note}</p>
+            </li>
+          );
+        })}
+      </ul>
+    </>
   );
 }

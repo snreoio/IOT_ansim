@@ -1,0 +1,121 @@
+// 경로 안전점수.
+//   - 경로를 일정 간격(기본 40m)으로 나눈 지점마다 지점 점수와 같은 고정 안전점수 공식을 적용하고 평균을 낸다
+//   - 가장 낮은 지점은 "취약 지점"으로 따로 알려준다
+//   - 보안등(40m)·CCTV(50m) 둘 다 없는 지점의 길이를 "감시 공백 구간"으로 세고, 그 비율만큼 최대 10점 감점
+//   - 실시간 감점(야간·인적·조용함·날씨)은 경로 가운데 지점 기준으로 한 번 뺀다
+import { sql } from '@/app/lib/db';
+import { RADIUS_M, type SafetySummary } from '@/app/lib/safety';
+import { calculateStaticScore } from '@/app/lib/score';
+import { realtimePenalties, type Realtime } from '@/app/lib/realtime';
+import { polylineLength, samplePolyline, type LatLng } from '@/app/lib/route/geo';
+
+const MAX_SAMPLES = 80; // 경로가 길면 간격을 넓혀서 지점 수를 제한
+const MIN_STEP_M = 40;
+const GAP_LIGHT_M = 40;
+const GAP_CCTV_M = 50;
+const ALONG_M = 50; // "경로 옆" 시설을 셀 때 경로에서의 거리
+const GAP_PENALTY_MAX = 10; // 경로 전체가 감시 공백이면 -10
+
+export type RouteScore = {
+  staticScore: number; // 지점 점수 평균
+  gapPenalty: number; // 감시 공백 비율 × 10
+  score: number; // 최종 = 평균 - 공백 감점 - 실시간 감점
+  realtime: Realtime;
+  gapMeters: number;
+  weakest: LatLng & { score: number };
+  along: { cctv: number; securityLight: number; safetyBell: number };
+};
+
+type Row = {
+  r: number;
+  i: number;
+  cctv_cnt: string; cctv_near: number | null;
+  light_cnt: string; light_near: number | null;
+  bell_cnt: string; bell_near: number | null;
+  police_cnt: string; police_near: number | null;
+};
+
+const num = (v: number | null) => (v === null ? null : Number(v));
+
+// 경로 여러 개의 샘플 지점을 쿼리 한 번에 계산
+async function sampleSummaries(samples: LatLng[][]) {
+  const points = samples.flatMap((pts, r) => pts.map((p, i) => [r, i, p.lat, p.lng]));
+  const rows = await sql<Row[]>`
+    WITH p AS (
+      SELECT (e->>0)::int AS r, (e->>1)::int AS i,
+             ST_SetSRID(ST_MakePoint((e->>3)::float8, (e->>2)::float8), 4326)::geography AS g
+      FROM jsonb_array_elements((${JSON.stringify(points)}::text)::jsonb) AS e
+    )
+    SELECT p.r, p.i,
+           c.cnt AS cctv_cnt, c.near AS cctv_near,
+           l.cnt AS light_cnt, l.near AS light_near,
+           b.cnt AS bell_cnt, b.near AS bell_near,
+           po.cnt AS police_cnt, po.near AS police_near
+    FROM p
+    CROSS JOIN LATERAL (SELECT COUNT(*) AS cnt, MIN(ST_Distance(geom::geography, p.g)) AS near
+                        FROM cctv WHERE ST_DWithin(geom::geography, p.g, ${RADIUS_M.cctv})) c
+    CROSS JOIN LATERAL (SELECT COUNT(*) AS cnt, MIN(ST_Distance(geom::geography, p.g)) AS near
+                        FROM security_light WHERE ST_DWithin(geom::geography, p.g, ${RADIUS_M.securityLight})) l
+    CROSS JOIN LATERAL (SELECT COUNT(*) AS cnt, MIN(ST_Distance(geom::geography, p.g)) AS near
+                        FROM safety_bell WHERE ST_DWithin(geom::geography, p.g, ${RADIUS_M.safetyBell})) b
+    CROSS JOIN LATERAL (SELECT COUNT(*) AS cnt, MIN(ST_Distance(geom::geography, p.g)) AS near
+                        FROM police_station WHERE ST_DWithin(geom::geography, p.g, ${RADIUS_M.police})) po
+    ORDER BY p.r, p.i`;
+  const byRoute: SafetySummary[][] = samples.map(() => []);
+  for (const row of rows) {
+    byRoute[row.r][row.i] = {
+      cctv: { count: Number(row.cctv_cnt), nearestDistance: num(row.cctv_near) },
+      securityLight: { count: Number(row.light_cnt), nearestDistance: num(row.light_near) },
+      safetyBell: { count: Number(row.bell_cnt), nearestDistance: num(row.bell_near) },
+      police: { count: Number(row.police_cnt), nearestDistance: num(row.police_near) },
+    };
+  }
+  return byRoute;
+}
+
+// 경로에서 ALONG_M 안에 있는 시설 수 (경로 하나당)
+async function alongCounts(coords: LatLng[]) {
+  const line = JSON.stringify({ type: 'LineString', coordinates: coords.map((p) => [p.lng, p.lat]) });
+  const [row] = await sql<{ cctv: string; light: string; bell: string }[]>`
+    WITH l AS (SELECT ST_SetSRID(ST_GeomFromGeoJSON(${line}::text), 4326)::geography AS g)
+    SELECT (SELECT COUNT(*) FROM cctv, l WHERE ST_DWithin(cctv.geom::geography, l.g, ${ALONG_M})) AS cctv,
+           (SELECT COUNT(*) FROM security_light s, l WHERE ST_DWithin(s.geom::geography, l.g, ${ALONG_M})) AS light,
+           (SELECT COUNT(*) FROM safety_bell b, l WHERE ST_DWithin(b.geom::geography, l.g, ${ALONG_M})) AS bell`;
+  return { cctv: Number(row.cctv), securityLight: Number(row.light), safetyBell: Number(row.bell) };
+}
+
+export async function scoreRoutes(routes: LatLng[][], at: Date): Promise<RouteScore[]> {
+  const steps = routes.map((c) => Math.max(MIN_STEP_M, polylineLength(c) / MAX_SAMPLES));
+  const samples = routes.map((c, k) => samplePolyline(c, steps[k]));
+  const [summaries, along, realtimes] = await Promise.all([
+    sampleSummaries(samples),
+    Promise.all(routes.map(alongCounts)),
+    Promise.all(samples.map((pts) => {
+      const mid = pts[Math.floor(pts.length / 2)];
+      return realtimePenalties(mid.lat, mid.lng, at);
+    })),
+  ]);
+
+  return routes.map((_, k) => {
+    const pts = samples[k];
+    const scores = summaries[k].map((s) => calculateStaticScore(s).score);
+    const staticScore = scores.reduce((a, b) => a + b, 0) / scores.length;
+    let w = 0;
+    scores.forEach((s, i) => { if (s < scores[w]) w = i; });
+    const gapCount = summaries[k].filter((s) =>
+      (s.securityLight.nearestDistance === null || s.securityLight.nearestDistance > GAP_LIGHT_M) &&
+      (s.cctv.nearestDistance === null || s.cctv.nearestDistance > GAP_CCTV_M),
+    ).length;
+    const realtime = realtimes[k];
+    const gapPenalty = GAP_PENALTY_MAX * (gapCount / scores.length);
+    return {
+      staticScore: Math.round(staticScore * 10) / 10,
+      gapPenalty: Math.round(gapPenalty * 10) / 10,
+      score: Math.round(Math.max(0, Math.min(100, staticScore - gapPenalty - realtime.totalPenalty))),
+      realtime,
+      gapMeters: Math.round(gapCount * steps[k]),
+      weakest: { ...pts[w], score: scores[w] },
+      along: along[k],
+    };
+  });
+}
