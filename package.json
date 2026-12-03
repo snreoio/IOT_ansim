@@ -9,7 +9,8 @@
     "lint": "eslint",
     "db:schema": "node --env-file=.env.local scripts/run-sql.mjs db/schema.sql",
     "db:load": "node --env-file=.env.local scripts/load-public-data.mjs",
-    "db:police": "node --env-file=.env --env-file=.env.local scripts/load-police.mjs"
+    "db:police": "node --env-file=.env --env-file=.env.local scripts/load-police.mjs",
+    "db:sdot-sensors": "node --env-file=.env --env-file=.env.local scripts/load-sdot-sensors.mjs"
   },
   "dependencies": {
     "next": "16.5.0",
@@ -24,6 +25,7 @@
     "@types/react-dom": "^19",
     "eslint": "^10",
     "eslint-config-next": "16.5.0",
+    "exceljs": "^4.4.0",
     "tailwindcss": "4.3.3",
     "typescript": "^5"
   }
