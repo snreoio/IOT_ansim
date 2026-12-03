@@ -10,7 +10,8 @@
     "db:schema": "node --env-file=.env.local scripts/run-sql.mjs db/schema.sql",
     "db:load": "node --env-file=.env.local scripts/load-public-data.mjs",
     "db:police": "node --env-file=.env --env-file=.env.local scripts/load-police.mjs",
-    "db:sdot-sensors": "node --env-file=.env --env-file=.env.local scripts/load-sdot-sensors.mjs"
+    "db:sdot-sensors": "node --env-file=.env --env-file=.env.local scripts/load-sdot-sensors.mjs",
+    "collect": "node --env-file=.env scripts/collect.mjs"
   },
   "dependencies": {
     "next": "16.5.0",

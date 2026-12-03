@@ -12,15 +12,29 @@ declare global {
 }
 
 type InfraSummary = { count: number; nearestDistance: number | null };
+type Factor = { penalty: number; available: boolean; note: string };
 type ScoreResult = {
-  score: number;
+  score: number; // 최종 = 고정 - 실시간 감점
+  staticScore: number;
   summary: { cctv: InfraSummary; securityLight: InfraSummary; safetyBell: InfraSummary; police: InfraSummary };
   cctvBonus: number;
   lightBonus: number;
   bellBonus: number;
   policeBonus: number;
   crimePenalty: number;
+  realtime: { night: Factor; people: Factor; quiet: Factor; weather: Factor; totalPenalty: number };
 };
+
+// 시연용 시각 선택: 지금 / 오늘 밤 11시 30분 (한국 시간)
+type TimeMode = 'now' | 'tonight';
+const tonightIso = () => `${new Date(Date.now() + 9 * 3600_000).toISOString().slice(0, 10)}T23:30:00+09:00`;
+
+const REALTIME_ROWS = [
+  { key: 'night', label: '야간' },
+  { key: 'people', label: '인적 (S-DoT 유동인구)' },
+  { key: 'quiet', label: '조용함 (S-DoT 소음)' },
+  { key: 'weather', label: '날씨 (기상청)' },
+] as const;
 
 const LAYER_STYLE = {
   cctv: { label: 'CCTV', color: '#2563eb', radius: 6 },
@@ -60,6 +74,7 @@ export default function SafetyMap() {
   const [picked, setPicked] = useState<{ lat: number; lng: number } | null>(null);
   const [result, setResult] = useState<ScoreResult | null>(null);
   const [loading, setLoading] = useState(false);
+  const [timeMode, setTimeMode] = useState<TimeMode>('now');
 
   // 1) 지도 만들기
   useEffect(() => {
@@ -141,14 +156,15 @@ export default function SafetyMap() {
 
     let cancelled = false;
     setLoading(true);
-    fetch(`/api/safety/score?lat=${picked.lat}&lng=${picked.lng}`)
+    const at = timeMode === 'tonight' ? `&at=${encodeURIComponent(tonightIso())}` : '';
+    fetch(`/api/safety/score?lat=${picked.lat}&lng=${picked.lng}${at}`)
       .then((r) => r.json())
       .then((json) => !cancelled && setResult(json))
       .finally(() => !cancelled && setLoading(false));
     return () => {
       cancelled = true;
     };
-  }, [picked]);
+  }, [picked, timeMode]);
 
   if (error) {
     return <div className="p-6 text-red-600">지도 오류: {error}</div>;
@@ -162,19 +178,55 @@ export default function SafetyMap() {
         <h1 className="text-lg font-bold">안심길</h1>
         <p className="mt-1 text-gray-500">지도를 클릭하면 그 지점의 안전점수를 보여줘요</p>
 
+        <div className="mt-3 flex gap-1 rounded-lg bg-gray-100 p-1 text-xs">
+          {(['now', 'tonight'] as const).map((m) => (
+            <button
+              key={m}
+              onClick={() => setTimeMode(m)}
+              className={`flex-1 rounded-md px-2 py-1 ${timeMode === m ? 'bg-white font-semibold shadow' : 'text-gray-500'}`}
+            >
+              {m === 'now' ? '지금' : '오늘 밤 11:30'}
+            </button>
+          ))}
+        </div>
+
         {loading && <p className="mt-4 text-gray-400">계산 중…</p>}
-        {!loading && result && (
-          <div className="mt-4 space-y-2">
+        {!loading && result?.realtime && (
+          <div className="mt-4 space-y-3">
             <p className={`text-4xl font-bold ${scoreColor(result.score)}`}>
               {result.score}
               <span className="text-base font-normal text-gray-400"> / 100</span>
             </p>
-            <ul className="space-y-1 text-gray-700">
-              <li>CCTV {result.summary.cctv.count}곳 (반경 150m) · +{result.cctvBonus.toFixed(1)}</li>
-              <li>보안등 {result.summary.securityLight.count}곳 (반경 100m) · +{result.lightBonus.toFixed(1)}</li>
-              <li>비상벨 {result.summary.safetyBell.count}곳 (반경 100m) · +{result.bellBonus.toFixed(1)}</li>
-              <li>파출소 {result.summary.police.count}곳 (반경 400m) · +{result.policeBonus.toFixed(1)}</li>
-            </ul>
+
+            <section>
+              <h2 className="font-semibold">고정 인프라 {result.staticScore}점</h2>
+              <ul className="mt-1 space-y-0.5 text-gray-700">
+                <li>CCTV {result.summary.cctv.count}곳 (150m) · +{result.cctvBonus.toFixed(1)}</li>
+                <li>보안등 {result.summary.securityLight.count}곳 (100m) · +{result.lightBonus.toFixed(1)}</li>
+                <li>비상벨 {result.summary.safetyBell.count}곳 (100m) · +{result.bellBonus.toFixed(1)}</li>
+                <li>파출소 {result.summary.police.count}곳 (400m) · +{result.policeBonus.toFixed(1)}</li>
+              </ul>
+            </section>
+
+            <section>
+              <h2 className="font-semibold">실시간 감점 −{result.realtime.totalPenalty.toFixed(1)}</h2>
+              <ul className="mt-1 space-y-1 text-gray-700">
+                {REALTIME_ROWS.map(({ key, label }) => {
+                  const f = result.realtime[key];
+                  return (
+                    <li key={key}>
+                      <div className="flex justify-between">
+                        <span>{label}</span>
+                        <span className={f.penalty > 0 ? 'text-red-600' : 'text-gray-400'}>
+                          {f.available ? `−${f.penalty.toFixed(1)}` : '자료 없음'}
+                        </span>
+                      </div>
+                      <p className="text-xs text-gray-400">{f.note}</p>
+                    </li>
+                  );
+                })}
+              </ul>
+            </section>
           </div>
         )}
 
