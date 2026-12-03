@@ -1,0 +1,25 @@
+# 30분마다 배포된 사이트의 /api/collect 를 호출해 서울 S-DoT 측정값을 DB 에 쌓는다.
+# (Vercel 무료 요금제의 Cron 은 하루 1번만 돼서 GitHub Actions 로 대신 호출)
+# 저장소 Settings → Secrets and variables → Actions 에 CRON_SECRET 을 등록해야 한다 (.env 의 값과 같게).
+name: collect-sdot
+
+on:
+  schedule:
+    - cron: '*/30 * * * *' # UTC 기준 매시 0분, 30분 (GitHub 사정으로 몇 분 늦을 수 있음)
+  workflow_dispatch: # Actions 탭에서 손으로도 실행 가능
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Call /api/collect
+        env:
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: |
+          status=$(curl -s -o response.json -w '%{http_code}' \
+            -H "Authorization: Bearer ${CRON_SECRET}" \
+            https://ansim-gil.vercel.app/api/collect)
+          cat response.json
+          echo
+          test "$status" = "200"
