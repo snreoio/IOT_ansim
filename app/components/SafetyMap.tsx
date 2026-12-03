@@ -58,9 +58,10 @@ function loadKakaoSdk(appKey: string): Promise<void> {
   });
 }
 
+// 색 기준은 서울 시가지 낮 점수 분포(중앙값 68, 상위 10% 89)에 맞춤
 function scoreColor(score: number) {
-  if (score >= 85) return 'text-green-600';
-  if (score >= 70) return 'text-yellow-600';
+  if (score >= 80) return 'text-green-600';
+  if (score >= 60) return 'text-yellow-600';
   return 'text-red-600';
 }
 
