@@ -34,22 +34,47 @@ const PTY: Record<string, Weather['precipType']> = {
 };
 
 /**
- * 지금 날씨. 실패하면 null (기상청 활용신청 승인 전이거나 API 장애) → 날씨 감점 없이 계산한다.
- * 초단기실황은 매시 정시 자료가 40분쯤 올라오므로 50분 전 시각의 정시를 기준으로 요청한다.
+ * 지금 날씨. 실패하면 null (활용신청 승인 전이거나 API 장애) → 날씨 감점 없이 계산한다.
+ * 같은 초단기실황 API 를 두 곳에서 받을 수 있다:
+ *   1) 기상청 API허브 (KMA_APIHUB_KEY, authKey)   ← 있으면 먼저 사용
+ *   2) 공공데이터포털 (DATA_GO_KR_SERVICE_KEY, serviceKey)
+ * 매시 정시 자료가 40분쯤 올라오므로 50분 전 시각의 정시를 기준으로 요청한다.
  */
 export async function currentWeather(lat: number, lng: number): Promise<Weather | null> {
-  const key = process.env.DATA_GO_KR_SERVICE_KEY;
-  if (!key) return null;
   const kst = new Date(Date.now() + 9 * 3600_000 - 50 * 60_000);
   const baseDate = kst.toISOString().slice(0, 10).replaceAll('-', '');
   const baseTime = `${kst.toISOString().slice(11, 13)}00`;
   const { nx, ny } = toKmaGrid(lat, lng);
-  const params = new URLSearchParams({
-    serviceKey: key, pageNo: '1', numOfRows: '10', dataType: 'JSON',
+  const common = {
+    pageNo: '1', numOfRows: '10', dataType: 'JSON',
     base_date: baseDate, base_time: baseTime, nx: String(nx), ny: String(ny),
-  });
+  };
+  const sources = [
+    process.env.KMA_APIHUB_KEY && {
+      url: 'https://apihub.kma.go.kr/api/typ02/openApi/VilageFcstInfoService_2.0/getUltraSrtNcst',
+      params: { ...common, authKey: process.env.KMA_APIHUB_KEY },
+    },
+    process.env.DATA_GO_KR_SERVICE_KEY && {
+      url: 'https://apis.data.go.kr/1360000/VilageFcstInfoService_2.0/getUltraSrtNcst',
+      params: { ...common, serviceKey: process.env.DATA_GO_KR_SERVICE_KEY },
+    },
+  ].filter(Boolean) as { url: string; params: Record<string, string> }[];
+
+  for (const src of sources) {
+    const weather = await fetchObservation(src.url, src.params, baseDate, baseTime);
+    if (weather) return weather;
+  }
+  return null;
+}
+
+async function fetchObservation(
+  url: string,
+  params: Record<string, string>,
+  baseDate: string,
+  baseTime: string,
+): Promise<Weather | null> {
   try {
-    const res = await fetch(`https://apis.data.go.kr/1360000/VilageFcstInfoService_2.0/getUltraSrtNcst?${params}`, {
+    const res = await fetch(`${url}?${new URLSearchParams(params)}`, {
       next: { revalidate: 600 }, // 같은 격자는 10분 동안 캐시
     });
     if (!res.ok) return null;
