@@ -8,7 +8,11 @@ type PeopleRow = { SERIAL: string; SENSING_TIME: string; VISITOR_COUNT: string }
 type EnvRow = { SERIAL: string; SENSING_TIME: string; AVG_NOISE: string; AVG_INTE_ILLU: string };
 
 // "2026-12-03_11:48:00" (한국 시간) → "2026-12-03 11:48:00"
-const toTimestamp = (t: string) => t.replace('_', ' ');
+// 가끔 "2026-12-02_23-08-03" 처럼 시각이 하이픈으로 오는 행이 있어서 둘 다 받고, 형식이 다르면 null (버림)
+const toTimestamp = (t: string) => {
+  const m = t.match(/^(\d{4}-\d{2}-\d{2})[_ T](\d{2})[:-](\d{2})[:-](\d{2})/);
+  return m ? `${m[1]} ${m[2]}:${m[3]}:${m[4]}` : null;
+};
 const num = (v: string | undefined) => (v === undefined || v.trim() === '' ? null : Number(v));
 
 async function fetchSeoul<T>(key: string, service: string, from: number, to: number): Promise<T[]> {
@@ -50,8 +54,9 @@ export async function collectSdot() {
     })),
   ];
 
-  // 같은 (센서, 시각) 이 두 번 오면 하나만
-  const unique = [...new Map(rows.map((r) => [`${r.serial}|${r.sensed_at}`, r])).values()];
+  // 시각 형식이 이상한 행은 버리고, 같은 (센서, 시각) 이 두 번 오면 하나만
+  const valid = rows.filter((r): r is typeof r & { sensed_at: string } => r.sensed_at !== null);
+  const unique = [...new Map(valid.map((r) => [`${r.serial}|${r.sensed_at}`, r])).values()];
   let inserted = 0;
   for (let i = 0; i < unique.length; i += 1000) {
     const chunk = unique.slice(i, i + 1000);
@@ -73,15 +78,23 @@ export async function collectSdot() {
 export type NearestSensor = {
   serial: string;
   distanceM: number;
-  sensedAt: string; // 한국 시간 "YYYY-MM-DD HH:MM:SS"
-  ageMinutes: number; // 측정 후 지난 시간
+  /** 'live' = 최신 측정값, 'hourly' = 지정한 시각과 같은 시간대의 최근 7일 평균 */
+  mode: 'live' | 'hourly';
+  sensedAt: string | null; // live: 측정 시각 (한국 시간)
+  ageMinutes: number | null; // live: 측정 후 지난 분
+  hour: number | null; // hourly: 몇 시대 평균인지 (0~23)
   value: number;
-  usualValue: number | null; // 같은 센서의 같은 시간대 평균 (쌓인 기록이 있을 때)
+  /** 같은 센서의 최근 7일 전체 평균 (하루 평균). 기록이 없으면 null */
+  usualValue: number | null;
 };
 
+const HISTORY_DAYS = 7;
+
 /**
- * 좌표 주변 가장 가까운 센서의 최신 값.
- * kind = 'people' 이면 방문자 수, 'env' 면 소음(dB). maxAgeMin 보다 오래된 값은 쓰지 않는다.
+ * 좌표 주변 가장 가까운 센서의 값. kind = 'people' 이면 방문자 수, 'env' 면 소음(dB).
+ * - atHour 가 없으면: 최신 측정값 (maxAgeMin 보다 오래된 값은 쓰지 않음)
+ * - atHour(0~23, 한국 시간)가 있으면: 그 시간대의 최근 7일 평균 ("오늘 밤 11시 반이라면?" 시뮬레이션)
+ * usualValue 는 그 센서의 최근 7일 하루 평균 → 지금(또는 그 시간대)이 평소보다 한산한지 비교에 쓴다.
  */
 export async function nearestReading(
   kind: 'people' | 'env',
@@ -89,41 +102,59 @@ export async function nearestReading(
   lng: number,
   radiusM: number,
   maxAgeMin: number,
+  atHour?: number,
 ): Promise<NearestSensor | null> {
   const point = sql`ST_SetSRID(ST_MakePoint(${lng}, ${lat}), 4326)::geography`;
   const valueCol = kind === 'people' ? sql`r.visitor_count` : sql`r.avg_noise`;
   // sensed_at 은 한국 시간 그대로 저장돼 있으므로 "지금"도 한국 시간으로 비교
   const nowKst = sql`(now() AT TIME ZONE 'Asia/Seoul')`;
-  const [row] = await sql<
-    { serial: string; dist: number; sensed_at: string; age_min: number; value: number; usual: number | null }[]
-  >`
-    WITH nearby AS (
-      SELECT s.serial, ST_Distance(s.geom::geography, ${point}) AS dist
-      FROM sdot_sensor s
-      WHERE s.kind = ${kind} AND ST_DWithin(s.geom::geography, ${point}, ${radiusM})
-    ),
-    latest AS (
-      SELECT DISTINCT ON (n.serial) n.serial, n.dist, r.sensed_at, ${valueCol} AS value
-      FROM nearby n JOIN sdot_reading r ON r.serial = n.serial
-      WHERE ${valueCol} IS NOT NULL AND r.sensed_at > ${nowKst} - make_interval(mins => ${maxAgeMin})
-      ORDER BY n.serial, r.sensed_at DESC
-    )
-    SELECT l.serial, l.dist, to_char(l.sensed_at, 'YYYY-MM-DD HH24:MI:SS') AS sensed_at,
-           EXTRACT(EPOCH FROM (${nowKst} - l.sensed_at)) / 60 AS age_min,
-           l.value,
-           (SELECT AVG(${valueCol}) FROM sdot_reading r
-             WHERE r.serial = l.serial AND ${valueCol} IS NOT NULL
-               AND EXTRACT(HOUR FROM r.sensed_at) = EXTRACT(HOUR FROM l.sensed_at)
-               AND r.sensed_at < l.sensed_at - interval '1 day') AS usual
-    FROM latest l
-    ORDER BY l.dist
-    LIMIT 1`;
+  const since = sql`${nowKst} - make_interval(days => ${HISTORY_DAYS})`;
+  const usual = sql`(SELECT AVG(${valueCol}) FROM sdot_reading r
+                      WHERE r.serial = c.serial AND ${valueCol} IS NOT NULL AND r.sensed_at > ${since})`;
+
+  type Row = { serial: string; dist: number; sensed_at: string | null; age_min: number | null; value: number; usual: number | null };
+  const rows =
+    atHour === undefined
+      ? await sql<Row[]>`
+          WITH nearby AS (
+            SELECT s.serial, ST_Distance(s.geom::geography, ${point}) AS dist
+            FROM sdot_sensor s
+            WHERE s.kind = ${kind} AND ST_DWithin(s.geom::geography, ${point}, ${radiusM})
+          ),
+          c AS (
+            SELECT DISTINCT ON (n.serial) n.serial, n.dist, r.sensed_at, ${valueCol} AS value
+            FROM nearby n JOIN sdot_reading r ON r.serial = n.serial
+            WHERE ${valueCol} IS NOT NULL AND r.sensed_at > ${nowKst} - make_interval(mins => ${maxAgeMin})
+            ORDER BY n.serial, r.sensed_at DESC
+          )
+          SELECT c.serial, c.dist, to_char(c.sensed_at, 'YYYY-MM-DD HH24:MI:SS') AS sensed_at,
+                 EXTRACT(EPOCH FROM (${nowKst} - c.sensed_at)) / 60 AS age_min, c.value, ${usual} AS usual
+          FROM c ORDER BY c.dist LIMIT 1`
+      : await sql<Row[]>`
+          WITH nearby AS (
+            SELECT s.serial, ST_Distance(s.geom::geography, ${point}) AS dist
+            FROM sdot_sensor s
+            WHERE s.kind = ${kind} AND ST_DWithin(s.geom::geography, ${point}, ${radiusM})
+          ),
+          c AS (
+            SELECT n.serial, n.dist, AVG(${valueCol}) AS value
+            FROM nearby n JOIN sdot_reading r ON r.serial = n.serial
+            WHERE ${valueCol} IS NOT NULL AND r.sensed_at > ${since}
+              AND EXTRACT(HOUR FROM r.sensed_at) = ${atHour}
+            GROUP BY n.serial, n.dist
+          )
+          SELECT c.serial, c.dist, NULL AS sensed_at, NULL AS age_min, c.value, ${usual} AS usual
+          FROM c ORDER BY c.dist LIMIT 1`;
+
+  const [row] = rows;
   if (!row) return null;
   return {
     serial: row.serial,
     distanceM: Number(row.dist),
+    mode: atHour === undefined ? 'live' : 'hourly',
     sensedAt: row.sensed_at,
-    ageMinutes: Math.round(Number(row.age_min)),
+    ageMinutes: row.age_min === null ? null : Math.round(Number(row.age_min)),
+    hour: atHour ?? null,
     value: Number(row.value),
     usualValue: row.usual === null ? null : Number(row.usual),
   };

@@ -38,11 +38,16 @@ export type Realtime = {
 
 export async function realtimePenalties(lat: number, lng: number, now = new Date()): Promise<Realtime> {
   const night = nightState(now, lat, lng);
+  // 지금과 1시간 넘게 다른 시각을 물으면(예: "오늘 밤 11:30") 센서 값은 그 시간대의 최근 7일 평균으로 본다
+  const simulated = Math.abs(now.getTime() - Date.now()) > 60 * 60_000;
+  const atHour = simulated ? new Date(now.getTime() + 9 * 3600_000).getUTCHours() : undefined;
   const [people, noise, weather] = await Promise.all([
-    nearestReading('people', lat, lng, PEOPLE_RADIUS_M, PEOPLE_MAX_AGE_MIN).catch(() => null),
-    nearestReading('env', lat, lng, NOISE_RADIUS_M, NOISE_MAX_AGE_MIN).catch(() => null),
+    nearestReading('people', lat, lng, PEOPLE_RADIUS_M, PEOPLE_MAX_AGE_MIN, atHour).catch(() => null),
+    nearestReading('env', lat, lng, NOISE_RADIUS_M, NOISE_MAX_AGE_MIN, atHour).catch(() => null),
     currentWeather(lat, lng),
   ]);
+  const when = (s: NearestSensor) =>
+    s.mode === 'hourly' ? `최근 7일 ${s.hour}시대 평균` : `${s.ageMinutes}분 전`;
 
   const nightFactor: Factor<NightState> = {
     penalty: NIGHT_MAX * night.weight,
@@ -51,7 +56,7 @@ export async function realtimePenalties(lat: number, lng: number, now = new Date
     data: night,
   };
 
-  // 인적: 평소 같은 시간대 기록이 쌓였으면 "평소 대비", 없으면 절대 기준(10분 40명)으로 판단
+  // 인적: 그 센서의 하루 평균(최근 7일) 대비 얼마나 한산한지. 기록이 없으면 절대 기준(10분 40명)으로 판단
   let peopleFactor: Factor<NearestSensor>;
   if (!people) {
     peopleFactor = { penalty: 0, available: false, note: `반경 ${PEOPLE_RADIUS_M}m 안 유동인구 센서 없음`, data: null };
@@ -63,9 +68,9 @@ export async function realtimePenalties(lat: number, lng: number, now = new Date
       penalty: PEOPLE_MAX * emptiness * night.weight,
       available: true,
       note:
-        `${Math.round(people.distanceM)}m 센서 · 10분 ${people.value}명` +
-        (people.usualValue ? ` (평소 ${Math.round(people.usualValue)}명)` : '') +
-        ` · ${people.ageMinutes}분 전`,
+        `${Math.round(people.distanceM)}m 센서 · 10분 ${Math.round(people.value)}명` +
+        (people.usualValue ? ` (하루 평균 ${Math.round(people.usualValue)}명)` : '') +
+        ` · ${when(people)}`,
       data: people,
     };
   }
@@ -78,7 +83,7 @@ export async function realtimePenalties(lat: number, lng: number, now = new Date
     quietFactor = {
       penalty: QUIET_MAX * quietness * night.weight,
       available: true,
-      note: `${Math.round(noise.distanceM)}m 센서 · 소음 ${noise.value}dB · ${noise.ageMinutes}분 전`,
+      note: `${Math.round(noise.distanceM)}m 센서 · 소음 ${Math.round(noise.value)}dB · ${when(noise)}`,
       data: noise,
     };
   }
