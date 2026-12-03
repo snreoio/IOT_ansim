@@ -8,7 +8,8 @@
     "start": "next start",
     "lint": "eslint",
     "db:schema": "node --env-file=.env.local scripts/run-sql.mjs db/schema.sql",
-    "db:load": "node --env-file=.env.local scripts/load-public-data.mjs"
+    "db:load": "node --env-file=.env.local scripts/load-public-data.mjs",
+    "db:police": "node --env-file=.env --env-file=.env.local scripts/load-police.mjs"
   },
   "dependencies": {
     "next": "16.5.0",
