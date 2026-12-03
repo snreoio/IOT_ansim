@@ -1,4 +1,4 @@
-# 안심길 — 실시간 안심 귀갓길
+﻿# 안심길 — 실시간 안심 귀갓길
 
 2026학년도 2학기 **지능사물인터넷** 기말 프로젝트.
 
@@ -33,7 +33,7 @@ GitHub Actions (30분마다 /api/collect 호출 → S-DoT 측정값 적재)
 | 데이터 | 출처 | 비고 |
 | --- | --- | --- |
 | CCTV | 공공데이터포털 전국CCTV표준데이터 | 서울 범위만 적재 |
-| 보안등 | 공공데이터포털 전국보안등정보표준데이터 | 서울 범위만 적재 |
+| 보안등 | 공공데이터포털 전국보안등정보표준데이터 (Open API) | 서울 25개 구, 좌표가 없는 건(마포·강남 등)은 카카오 주소 검색으로 좌표 변환. 약 16만 곳 |
 | 안전비상벨 | 공공데이터포털 전국안전비상벨위치표준데이터 | 서울 범위만 적재 |
 | 지구대·파출소 | 경찰청_전국 지구대 파출소 주소 현황 (API) | 카카오 로컬 API로 주소 → 좌표 |
 | S-DoT 센서 위치 | 서울 열린데이터광장 설치 위치정보 엑셀 | 유동인구 134곳, 환경 1,170곳 |
@@ -57,7 +57,8 @@ npm run dev
 ```bash
 npm run db:schema         # 테이블 만들기 (PostGIS)
 python scripts/clean_public_data.py   # data/raw 의 공공데이터 CSV → 서울만 data/clean
-npm run db:load           # CCTV·보안등·비상벨
+npm run db:load           # CCTV·비상벨 (파일)
+npm run db:lights         # 보안등 서울 전체 (Open API + 카카오 주소 검색)
 npm run db:police         # 파출소 (카카오 주소 검색)
 npm run db:sdot-sensors   # S-DoT 센서 위치
 npm run collect           # S-DoT 최신 측정값 한 번 수집
