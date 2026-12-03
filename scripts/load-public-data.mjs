@@ -36,10 +36,7 @@ const TABLES = {
     cols: ['address', 'purpose', 'camera_count'],
     map: (r) => [r.address || null, r.purpose || null, Number(r.camera_count) || 1],
   },
-  security_light: {
-    cols: ['address', 'light_count'],
-    map: (r) => [r.address || null, Number(r.light_count) || 1],
-  },
+  // 보안등은 파일이 5만 건에서 잘려 있어서 여기서 넣지 않는다 → npm run db:lights (Open API) 사용
   safety_bell: {
     cols: ['address'],
     map: (r) => [r.address || null],
