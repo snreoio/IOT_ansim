@@ -30,7 +30,8 @@ const noise = await sql`
     AND r.sensed_at > (now() AT TIME ZONE 'Asia/Seoul') - interval '3 days'
   GROUP BY 1 ORDER BY 1`;
 const [counts] = await sql`
-  SELECT (SELECT COUNT(*) FROM cctv)::int AS cctv, (SELECT COUNT(*) FROM security_light)::int AS light,
+  SELECT (SELECT COUNT(*) FROM cctv)::int AS cctv_all, (SELECT COUNT(*) FROM cctv_safety)::int AS cctv,
+         (SELECT COUNT(*) FROM security_light)::int AS light,
          (SELECT COUNT(*) FROM safety_bell)::int AS bell, (SELECT COUNT(*) FROM police_station)::int AS police,
          (SELECT COUNT(*) FROM sdot_sensor)::int AS sensors, (SELECT COUNT(*) FROM sdot_reading)::int AS readings,
          to_char(MIN(sensed_at), 'MM-DD HH24:MI') AS since, to_char(MAX(sensed_at), 'MM-DD HH24:MI') AS until

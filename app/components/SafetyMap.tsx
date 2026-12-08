@@ -202,7 +202,18 @@ export default function SafetyMap() {
         });
         drawLayers(map);
         setReady(true);
-        locateMe();
+        // 주소로 바로 열기: ?from=위도,경도&to=위도,경도[&fromName=&toName=&time=tonight] (발표·공유용 링크)
+        const q = new URLSearchParams(window.location.search);
+        const parse = (v: string | null, label: string): Place | null => {
+          const [lat, lng] = (v ?? '').split(',').map(Number);
+          return Number.isFinite(lat) && Number.isFinite(lng) && v ? { lat, lng, label } : null;
+        };
+        const qFrom = parse(q.get('from'), q.get('fromName') || '링크로 정한 출발지');
+        const qTo = parse(q.get('to'), q.get('toName') || '링크로 정한 목적지');
+        if (q.get('time') === 'tonight') setTimeMode('tonight');
+        if (qTo) setDest(qTo);
+        if (qFrom) setOrigin(qFrom);
+        else locateMe();
       })
       .catch((e) => setError(e.message));
     return () => {
