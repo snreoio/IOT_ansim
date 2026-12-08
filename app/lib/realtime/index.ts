@@ -4,7 +4,9 @@
 //   조용함 : 가까운 S-DoT 환경 센서의 소음이 낮을수록 = 주변에 사람·차가 없음 (밤에만)
 //   날씨   : 비·눈이 오면 시야와 노면이 나빠짐 (낮에도 적용)
 // 각 항목은 데이터가 없으면(센서가 멀거나, 값이 오래됐거나, API 실패) 감점 0 으로 두고 이유를 남긴다.
-import { nearestReading, type NearestSensor } from '@/app/lib/realtime/sdot';
+//
+// 지점 점수는 그 지점 하나로, 경로 점수는 경로 위 여러 지점(realtimeAlong)으로 계산한다.
+import { nearestReadings, type NearestSensor } from '@/app/lib/realtime/sdot';
 import { nightState, type NightState } from '@/app/lib/realtime/night';
 import { currentWeather, type Weather } from '@/app/lib/realtime/weather';
 
@@ -36,75 +38,138 @@ export type Realtime = {
   totalPenalty: number;
 };
 
-export async function realtimePenalties(lat: number, lng: number, now = new Date()): Promise<Realtime> {
-  const night = nightState(now, lat, lng);
-  // 지금과 1시간 넘게 다른 시각을 물으면(예: "오늘 밤 11:30") 센서 값은 그 시간대의 최근 7일 평균으로 본다
+// 지금과 1시간 넘게 다른 시각을 물으면(예: "오늘 밤 11:30") 센서 값은 그 시간대의 최근 7일 평균으로 본다
+function simulatedHour(now: Date) {
   const simulated = Math.abs(now.getTime() - Date.now()) > 60 * 60_000;
-  const atHour = simulated ? new Date(now.getTime() + 9 * 3600_000).getUTCHours() : undefined;
-  const [people, noise, weather] = await Promise.all([
-    nearestReading('people', lat, lng, PEOPLE_RADIUS_M, PEOPLE_MAX_AGE_MIN, atHour).catch(() => null),
-    nearestReading('env', lat, lng, NOISE_RADIUS_M, NOISE_MAX_AGE_MIN, atHour).catch(() => null),
-    currentWeather(lat, lng),
-  ]);
-  const when = (s: NearestSensor) =>
-    s.mode === 'hourly' ? `최근 7일 ${s.hour}시대 평균` : `${s.ageMinutes}분 전`;
+  return simulated ? new Date(now.getTime() + 9 * 3600_000).getUTCHours() : undefined;
+}
 
-  const nightFactor: Factor<NightState> = {
+const when = (s: NearestSensor) => (s.mode === 'hourly' ? `최근 7일 ${s.hour}시대 평균` : `${s.ageMinutes}분 전`);
+
+// 인적: 그 센서의 하루 평균(최근 7일) 대비 얼마나 한산한지. 기록이 없으면 절대 기준(10분 40명)으로 판단
+function peoplePenalty(s: NearestSensor, nightWeight: number) {
+  const emptiness = s.usualValue
+    ? clamp01(1 - s.value / s.usualValue)
+    : clamp01((PEOPLE_BUSY - s.value) / PEOPLE_BUSY);
+  return PEOPLE_MAX * emptiness * nightWeight;
+}
+
+function quietPenalty(s: NearestSensor, nightWeight: number) {
+  return QUIET_MAX * clamp01((NOISE_LIVELY_DB - s.value) / (NOISE_LIVELY_DB - NOISE_QUIET_DB)) * nightWeight;
+}
+
+function nightFactor(night: NightState): Factor<NightState> {
+  return {
     penalty: NIGHT_MAX * night.weight,
     available: true,
     note: `${night.kstTime} · ${night.label} (일몰 ${night.sunset})`,
     data: night,
   };
+}
 
-  // 인적: 그 센서의 하루 평균(최근 7일) 대비 얼마나 한산한지. 기록이 없으면 절대 기준(10분 40명)으로 판단
-  let peopleFactor: Factor<NearestSensor>;
-  if (!people) {
-    peopleFactor = { penalty: 0, available: false, note: `반경 ${PEOPLE_RADIUS_M}m 안 유동인구 센서 없음`, data: null };
-  } else {
-    const emptiness = people.usualValue
-      ? clamp01(1 - people.value / people.usualValue)
-      : clamp01((PEOPLE_BUSY - people.value) / PEOPLE_BUSY);
-    peopleFactor = {
-      penalty: PEOPLE_MAX * emptiness * night.weight,
-      available: true,
-      note:
-        `${Math.round(people.distanceM)}m 센서 · 10분 ${Math.round(people.value)}명` +
-        (people.usualValue ? ` (하루 평균 ${Math.round(people.usualValue)}명)` : '') +
-        ` · ${when(people)}`,
-      data: people,
-    };
-  }
+function weatherFactor(weather: Weather | null): Factor<Weather> {
+  if (!weather) return { penalty: 0, available: false, note: '기상청 실황을 받지 못함', data: null };
+  const snowy = weather.precipType.includes('눈');
+  const wet = weather.precipType !== '없음';
+  return {
+    penalty: !wet ? 0 : (snowy ? 6 : 4) + (weather.rain1h >= 10 ? 2 : 0),
+    available: true,
+    note:
+      `${weather.precipType === '없음' ? '강수 없음' : weather.precipType}` +
+      (weather.rain1h ? ` ${weather.rain1h}mm` : '') +
+      (weather.temperature !== null ? ` · ${weather.temperature}℃` : ''),
+    data: weather,
+  };
+}
 
-  let quietFactor: Factor<NearestSensor>;
-  if (!noise) {
-    quietFactor = { penalty: 0, available: false, note: `반경 ${NOISE_RADIUS_M}m 안 환경 센서 없음`, data: null };
-  } else {
-    const quietness = clamp01((NOISE_LIVELY_DB - noise.value) / (NOISE_LIVELY_DB - NOISE_QUIET_DB));
-    quietFactor = {
-      penalty: QUIET_MAX * quietness * night.weight,
-      available: true,
-      note: `${Math.round(noise.distanceM)}m 센서 · 소음 ${Math.round(noise.value)}dB · ${when(noise)}`,
-      data: noise,
-    };
-  }
+const total = (r: Omit<Realtime, 'totalPenalty'>): Realtime => ({
+  ...r,
+  totalPenalty: r.night.penalty + r.people.penalty + r.quiet.penalty + r.weather.penalty,
+});
 
-  let weatherFactor: Factor<Weather>;
-  if (!weather) {
-    weatherFactor = { penalty: 0, available: false, note: '기상청 실황을 받지 못함', data: null };
-  } else {
-    const snowy = weather.precipType.includes('눈');
-    const wet = weather.precipType !== '없음';
-    const penalty = !wet ? 0 : (snowy ? 6 : 4) + (weather.rain1h >= 10 ? 2 : 0);
-    weatherFactor = {
-      penalty,
-      available: true,
-      note: `${weather.precipType === '없음' ? '강수 없음' : weather.precipType}` +
-        (weather.rain1h ? ` ${weather.rain1h}mm` : '') +
-        (weather.temperature !== null ? ` · ${weather.temperature}℃` : ''),
-      data: weather,
-    };
-  }
+/** 지점 하나의 실시간 감점 */
+export async function realtimePenalties(lat: number, lng: number, now = new Date()): Promise<Realtime> {
+  const night = nightState(now, lat, lng);
+  const atHour = simulatedHour(now);
+  const [[people], [noise], weather] = await Promise.all([
+    nearestReadings('people', [{ lat, lng }], PEOPLE_RADIUS_M, PEOPLE_MAX_AGE_MIN, atHour).catch(() => [null]),
+    nearestReadings('env', [{ lat, lng }], NOISE_RADIUS_M, NOISE_MAX_AGE_MIN, atHour).catch(() => [null]),
+    currentWeather(lat, lng),
+  ]);
 
-  const totalPenalty = nightFactor.penalty + peopleFactor.penalty + quietFactor.penalty + weatherFactor.penalty;
-  return { night: nightFactor, people: peopleFactor, quiet: quietFactor, weather: weatherFactor, totalPenalty };
+  const peopleFactor: Factor<NearestSensor> = !people
+    ? { penalty: 0, available: false, note: `반경 ${PEOPLE_RADIUS_M}m 안 유동인구 센서 없음`, data: null }
+    : {
+        penalty: peoplePenalty(people, night.weight),
+        available: true,
+        note:
+          `${Math.round(people.distanceM)}m 센서 · 10분 ${Math.round(people.value)}명` +
+          (people.usualValue ? ` (하루 평균 ${Math.round(people.usualValue)}명)` : '') +
+          ` · ${when(people)}`,
+        data: people,
+      };
+  const quietFactor: Factor<NearestSensor> = !noise
+    ? { penalty: 0, available: false, note: `반경 ${NOISE_RADIUS_M}m 안 환경 센서 없음`, data: null }
+    : {
+        penalty: quietPenalty(noise, night.weight),
+        available: true,
+        note: `${Math.round(noise.distanceM)}m 센서 · 소음 ${Math.round(noise.value)}dB · ${when(noise)}`,
+        data: noise,
+      };
+
+  return total({ night: nightFactor(night), people: peopleFactor, quiet: quietFactor, weather: weatherFactor(weather) });
+}
+
+/**
+ * 경로 위 여러 지점(points, 보통 200m 간격)의 실시간 감점.
+ * - 야간·날씨는 경로 어디서나 같으므로 가운데 지점 기준 한 번
+ * - 인적·조용함은 지점마다 가장 가까운 센서로 감점을 구해 평균. 센서가 닿지 않는 지점은 0 으로 넣는다
+ *   (= 센서가 닿는 구간 비율만큼만 감점 → 조용한 골목을 많이 지나는 경로일수록 더 깎임)
+ */
+export async function realtimeAlong(points: { lat: number; lng: number }[], now = new Date()): Promise<Realtime> {
+  const mid = points[Math.floor(points.length / 2)];
+  const night = nightState(now, mid.lat, mid.lng);
+  const atHour = simulatedHour(now);
+  const [people, noise, weather] = await Promise.all([
+    nearestReadings('people', points, PEOPLE_RADIUS_M, PEOPLE_MAX_AGE_MIN, atHour).catch(() => points.map(() => null)),
+    nearestReadings('env', points, NOISE_RADIUS_M, NOISE_MAX_AGE_MIN, atHour).catch(() => points.map(() => null)),
+    currentWeather(mid.lat, mid.lng),
+  ]);
+
+  const along = (
+    list: (NearestSensor | null)[],
+    penaltyOf: (s: NearestSensor) => number,
+    describe: (hit: NearestSensor[]) => string,
+    noneNote: string,
+  ): Factor<NearestSensor> => {
+    const hit = list.filter((s): s is NearestSensor => s !== null);
+    if (hit.length === 0) return { penalty: 0, available: false, note: noneNote, data: null };
+    const penalty = list.reduce((a, s) => a + (s ? penaltyOf(s) : 0), 0) / list.length;
+    const sensors = new Set(hit.map((s) => s.serial)).size;
+    const coverage = Math.round((100 * hit.length) / list.length);
+    return { penalty, available: true, note: `센서 ${sensors}대 · 경로의 ${coverage}% 구간 · ${describe(hit)}`, data: null };
+  };
+  const avg = (xs: number[]) => xs.reduce((a, b) => a + b, 0) / xs.length;
+
+  const peopleFactor = along(
+    people,
+    (s) => peoplePenalty(s, night.weight),
+    (hit) => {
+      const withUsual = hit.filter((s) => s.usualValue);
+      return (
+        `평균 10분 ${Math.round(avg(hit.map((s) => s.value)))}명` +
+        (withUsual.length ? ` (하루 평균의 ${Math.round(100 * avg(withUsual.map((s) => s.value / s.usualValue!)))}%)` : '') +
+        ` · ${when(hit[0])}`
+      );
+    },
+    `경로 ${PEOPLE_RADIUS_M}m 안 유동인구 센서 없음`,
+  );
+  const quietFactor = along(
+    noise,
+    (s) => quietPenalty(s, night.weight),
+    (hit) => `평균 소음 ${Math.round(avg(hit.map((s) => s.value)))}dB · ${when(hit[0])}`,
+    `경로 ${NOISE_RADIUS_M}m 안 환경 센서 없음`,
+  );
+
+  return total({ night: nightFactor(night), people: peopleFactor, quiet: quietFactor, weather: weatherFactor(weather) });
 }

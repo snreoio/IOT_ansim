@@ -3,11 +3,12 @@
 //     (지점마다 그 자치구의 범죄 감점 0~5 와 50m 안 범죄주의구간 등급×0.8 도 함께 뺀다)
 //   - 가장 낮은 지점은 "취약 지점"으로 따로 알려준다
 //   - 보안등(40m)·CCTV(50m) 둘 다 없는 지점의 길이를 "감시 공백 구간"으로 세고, 그 비율만큼 최대 10점 감점
-//   - 실시간 감점(야간·인적·조용함·날씨)은 경로 가운데 지점 기준으로 한 번 뺀다
+//   - 실시간 감점: 야간·날씨는 경로 가운데 기준 한 번, 인적·조용함은 경로를 따라 200m 마다 가장 가까운
+//     S-DoT 센서로 구해 평균 (센서가 닿지 않는 구간은 0)
 import { sql } from '@/app/lib/db';
 import { RADIUS_M, type SafetySummary } from '@/app/lib/safety';
 import { calculateStaticScore } from '@/app/lib/score';
-import { realtimePenalties, type Realtime } from '@/app/lib/realtime';
+import { realtimeAlong, type Realtime } from '@/app/lib/realtime';
 import { polylineLength, samplePolyline, type LatLng } from '@/app/lib/route/geo';
 import { crimeGrades, HOTSPOT_PENALTY_PER_GRADE } from '@/app/lib/crime-grid';
 
@@ -19,6 +20,7 @@ const GAP_LIGHT_M = 40;
 const GAP_CCTV_M = 50;
 const ALONG_M = 50; // "경로 옆" 시설을 셀 때 경로에서의 거리
 const GAP_PENALTY_MAX = 10; // 경로 전체가 감시 공백이면 -10
+const REALTIME_STEP_M = 200; // 인적·조용함 센서를 찾는 간격
 
 export type RouteScore = {
   staticScore: number; // 지점 점수 평균 (자치구 범죄 감점 포함)
@@ -107,10 +109,8 @@ export async function scoreRoutes(routes: LatLng[][], at: Date): Promise<RouteSc
     sampleSummaries(samples),
     Promise.all(samples.map(crimeGrades)),
     Promise.all(routes.map(alongCounts)),
-    Promise.all(samples.map((pts) => {
-      const mid = pts[Math.floor(pts.length / 2)];
-      return realtimePenalties(mid.lat, mid.lng, at);
-    })),
+    // 인적·조용함은 경로를 따라 200m 마다 가장 가까운 센서로 (경로마다 다른 센서를 지나면 감점이 달라짐)
+    Promise.all(routes.map((c) => realtimeAlong(samplePolyline(c, REALTIME_STEP_M), at))),
   ]);
 
   return routes.map((_, k) => {
