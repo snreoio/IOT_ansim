@@ -28,6 +28,7 @@ type ScoreResult = {
   policeBonus: number;
   crimePenalty: number;
   crime: { district: string; year: number; violent: number; assault: number; penalty: number } | null;
+  hotspot: { grade: number; penalty: number };
   realtime: Realtime;
 };
 type RouteResult = {
@@ -39,6 +40,7 @@ type RouteResult = {
   staticScore: number;
   crimePenalty: number;
   districts: string[];
+  hotspot: { penalty: number; maxGrade: number; highMeters: number };
   gapPenalty: number;
   score: number;
   realtime: Realtime;
@@ -76,6 +78,7 @@ const SEOUL_BOX = { minLat: 37.41, maxLat: 37.72, minLng: 126.76, maxLng: 127.19
 const inSeoul = (p: LatLng) =>
   p.lat >= SEOUL_BOX.minLat && p.lat <= SEOUL_BOX.maxLat && p.lng >= SEOUL_BOX.minLng && p.lng <= SEOUL_BOX.maxLng;
 const SHOW_LAYERS_MAX_LEVEL = 4; // 카카오맵 레벨이 작을수록 확대. 4 이하(약 250m 축척)에서만 점을 그림
+const CRIME_ZONE_MAX_LEVEL = 7; // 범죄주의구간 이미지는 7 이하(약 2km 축척)에서만
 
 function loadKakaoSdk(appKey: string): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -116,6 +119,24 @@ export default function SafetyMap() {
   const [error, setError] = useState<string | null>(KAKAO_KEY ? null : 'NEXT_PUBLIC_KAKAO_MAP_JS_KEY 가 설정되지 않았습니다');
   const [ready, setReady] = useState(false);
   const [hint, setHint] = useState('지도를 확대하면 CCTV·보안등·비상벨 위치가 보여요');
+  // 범죄주의구간 겹쳐 보기: 지도 화면 범위의 이미지를 서버(/api/crime-zone/image)에서 받아 지도 위에 덮음
+  const [showCrimeZone, setShowCrimeZone] = useState(false);
+  const [crimeImg, setCrimeImg] = useState<string | null>(null);
+  const onMapIdle = useRef<() => void>(() => {});
+  onMapIdle.current = () => updateCrimeImg(showCrimeZone);
+  function updateCrimeImg(show: boolean) {
+    const map = mapRef.current;
+    if (!show || !map || !mapEl.current) return setCrimeImg(null);
+    if (map.getLevel() > CRIME_ZONE_MAX_LEVEL) return setCrimeImg(null);
+    const b = map.getBounds();
+    const sw = b.getSouthWest();
+    const ne = b.getNorthEast();
+    const { clientWidth: w, clientHeight: h } = mapEl.current;
+    setCrimeImg(
+      `/api/crime-zone/image?swLat=${sw.getLat().toFixed(5)}&swLng=${sw.getLng().toFixed(5)}` +
+        `&neLat=${ne.getLat().toFixed(5)}&neLng=${ne.getLng().toFixed(5)}&w=${Math.min(w, 1600)}&h=${Math.min(h, 1600)}`,
+    );
+  }
   const [mode, setMode] = useState<'route' | 'point'>('route');
   const [timeMode, setTimeMode] = useState<TimeMode>('now');
 
@@ -167,7 +188,13 @@ export default function SafetyMap() {
           level: 3,
         });
         mapRef.current = map;
-        maps.event.addListener(map, 'idle', () => drawLayers(map));
+        maps.event.addListener(map, 'idle', () => {
+          drawLayers(map);
+          onMapIdle.current();
+        });
+        // 지도를 움직이는 동안 범죄주의구간 이미지는 위치가 안 맞으니 숨겼다가 멈추면 다시 받음
+        maps.event.addListener(map, 'dragstart', () => setCrimeImg(null));
+        maps.event.addListener(map, 'zoom_start', () => setCrimeImg(null));
         maps.event.addListener(map, 'click', (e: any) => {
           // 경로 선을 누른 클릭이 지도 클릭으로도 들어오는 것을 막음
           if (Date.now() < ignoreMapClickUntil.current) return;
@@ -394,6 +421,15 @@ export default function SafetyMap() {
   return (
     <div className="relative h-dvh w-full">
       <div ref={mapEl} className="h-full w-full" />
+      {crimeImg && (
+        // 경로 선·지도 글자가 비쳐 보이도록 곱하기(multiply)로 겹침
+        // eslint-disable-next-line @next/next/no-img-element -- 지도 화면에 딱 맞춘 WMS 이미지라 next/image 최적화가 필요 없음
+        <img
+          src={crimeImg}
+          alt=""
+          className="pointer-events-none absolute inset-0 z-[1] h-full w-full opacity-80 mix-blend-multiply"
+        />
+      )}
 
       <aside className="absolute inset-x-3 bottom-3 z-10 max-h-[55dvh] overflow-y-auto rounded-xl bg-white/95 p-4 text-sm text-gray-900 shadow-lg sm:inset-x-auto sm:bottom-auto sm:left-3 sm:top-3 sm:max-h-[calc(100dvh-1.5rem)] sm:w-80">
         <div className="flex items-baseline justify-between">
@@ -524,6 +560,10 @@ export default function SafetyMap() {
                     <p className="text-gray-400">
                       └ 자치구 범죄 감점 평균 −{route.crimePenalty.toFixed(1)} 포함 ({route.districts.join('·') || '구 정보 없음'})
                     </p>
+                    <p className="text-gray-400">
+                      └ 범죄주의구간 감점 평균 −{route.hotspot.penalty.toFixed(1)} 포함 (최고 {route.hotspot.maxGrade}등급
+                      {route.hotspot.highMeters > 0 && ` · 5등급 이상 ${route.hotspot.highMeters}m`})
+                    </p>
                     <div className="flex justify-between">
                       <span>감시 공백 ({route.gapMeters}m)</span>
                       <span className={route.gapPenalty > 0 ? 'text-red-600' : 'text-gray-400'}>−{route.gapPenalty.toFixed(1)}</span>
@@ -559,6 +599,10 @@ export default function SafetyMap() {
                         </span>
                       </li>
                     )}
+                    <li>
+                      범죄주의구간 {result.hotspot.grade > 0 ? `${result.hotspot.grade}등급` : '없음'} (50m) ·{' '}
+                      <span className={result.hotspot.penalty > 0 ? 'text-red-600' : ''}>−{result.hotspot.penalty.toFixed(1)}</span>
+                    </li>
                   </ul>
                 </section>
                 <section className="text-gray-700">
@@ -577,6 +621,27 @@ export default function SafetyMap() {
             </span>
           ))}
         </div>
+        <label className="mt-2 flex items-center gap-2 text-xs text-gray-700">
+          <input
+            type="checkbox"
+            checked={showCrimeZone}
+            onChange={(e) => {
+              setShowCrimeZone(e.target.checked);
+              updateCrimeImg(e.target.checked);
+            }}
+          />
+          범죄주의구간 보기
+          <span
+            className="h-2 w-16 rounded"
+            style={{ background: 'linear-gradient(to right, #ffffb2, #fd9b43, #bd0026)' }}
+          />
+          <span className="text-gray-400">1~10등급</span>
+        </label>
+        {showCrimeZone && (
+          <p className="mt-1 text-xs text-gray-400">
+            경찰청 5대 범죄 밀도(생활안전지도). 등급이 높다고 지금 위험하다는 뜻은 아니에요
+          </p>
+        )}
         <p className="mt-2 text-xs text-gray-400">{hint}</p>
       </aside>
     </div>

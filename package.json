@@ -13,6 +13,7 @@
     "db:sdot-sensors": "node --env-file=.env --env-file=.env.local scripts/load-sdot-sensors.mjs",
     "collect": "node --env-file=.env scripts/collect.mjs",
     "db:crime": "node --env-file=.env --env-file=.env.local scripts/load-district-crime.mjs",
+    "db:crime-grid": "node --env-file=.env --env-file=.env.local scripts/load-crime-grid.mjs",
     "db:lights": "node --env-file=.env --env-file=.env.local scripts/load-security-light-api.mjs"
   },
   "dependencies": {
@@ -29,6 +30,7 @@
     "eslint": "^10",
     "eslint-config-next": "16.5.0",
     "exceljs": "^4.4.0",
+    "pngjs": "^7.0.0",
     "tailwindcss": "4.3.3",
     "typescript": "^5"
   }

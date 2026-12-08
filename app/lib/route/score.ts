@@ -1,6 +1,6 @@
 // 경로 안전점수.
 //   - 경로를 일정 간격(기본 40m)으로 나눈 지점마다 지점 점수와 같은 고정 안전점수 공식을 적용하고 평균을 낸다
-//     (지점마다 그 자치구의 범죄 감점 0~5 도 함께 뺀다)
+//     (지점마다 그 자치구의 범죄 감점 0~5 와 50m 안 범죄주의구간 등급×0.8 도 함께 뺀다)
 //   - 가장 낮은 지점은 "취약 지점"으로 따로 알려준다
 //   - 보안등(40m)·CCTV(50m) 둘 다 없는 지점의 길이를 "감시 공백 구간"으로 세고, 그 비율만큼 최대 10점 감점
 //   - 실시간 감점(야간·인적·조용함·날씨)은 경로 가운데 지점 기준으로 한 번 뺀다
@@ -9,6 +9,9 @@ import { RADIUS_M, type SafetySummary } from '@/app/lib/safety';
 import { calculateStaticScore } from '@/app/lib/score';
 import { realtimePenalties, type Realtime } from '@/app/lib/realtime';
 import { polylineLength, samplePolyline, type LatLng } from '@/app/lib/route/geo';
+import { crimeGrades, HOTSPOT_PENALTY_PER_GRADE } from '@/app/lib/crime-grid';
+
+const HOTSPOT_HIGH_GRADE = 5; // 이 등급 이상을 "범죄주의구간 통과"로 센다
 
 const MAX_SAMPLES = 80; // 경로가 길면 간격을 넓혀서 지점 수를 제한
 const MIN_STEP_M = 40;
@@ -19,8 +22,10 @@ const GAP_PENALTY_MAX = 10; // 경로 전체가 감시 공백이면 -10
 
 export type RouteScore = {
   staticScore: number; // 지점 점수 평균 (자치구 범죄 감점 포함)
-  crimePenalty: number; // 지점별 범죄 감점 평균 (staticScore 에 이미 반영됨, 화면 표시용)
+  crimePenalty: number; // 지점별 자치구 범죄 감점 평균 (staticScore 에 이미 반영됨, 화면 표시용)
   districts: string[]; // 지나는 구
+  // 범죄주의구간: 감점 평균(staticScore 에 이미 반영됨), 경로 위 최고 등급, 5등급 이상 구간 길이
+  hotspot: { penalty: number; maxGrade: number; highMeters: number };
   gapPenalty: number; // 감시 공백 비율 × 10
   score: number; // 최종 = 평균 - 공백 감점 - 실시간 감점
   realtime: Realtime;
@@ -98,8 +103,9 @@ async function alongCounts(coords: LatLng[]) {
 export async function scoreRoutes(routes: LatLng[][], at: Date): Promise<RouteScore[]> {
   const steps = routes.map((c) => Math.max(MIN_STEP_M, polylineLength(c) / MAX_SAMPLES));
   const samples = routes.map((c, k) => samplePolyline(c, steps[k]));
-  const [{ byRoute: summaries, crime }, along, realtimes] = await Promise.all([
+  const [{ byRoute: summaries, crime }, hotspots, along, realtimes] = await Promise.all([
     sampleSummaries(samples),
+    Promise.all(samples.map(crimeGrades)),
     Promise.all(routes.map(alongCounts)),
     Promise.all(samples.map((pts) => {
       const mid = pts[Math.floor(pts.length / 2)];
@@ -109,8 +115,12 @@ export async function scoreRoutes(routes: LatLng[][], at: Date): Promise<RouteSc
 
   return routes.map((_, k) => {
     const pts = samples[k];
-    const scores = summaries[k].map((s, i) => calculateStaticScore(s, crime[k][i].penalty).score);
+    const grades = hotspots[k];
+    const scores = summaries[k].map(
+      (s, i) => calculateStaticScore(s, crime[k][i].penalty + grades[i] * HOTSPOT_PENALTY_PER_GRADE).score,
+    );
     const crimePenalty = crime[k].reduce((a, c) => a + c.penalty, 0) / crime[k].length;
+    const hotspotPenalty = (grades.reduce((a, g) => a + g, 0) / grades.length) * HOTSPOT_PENALTY_PER_GRADE;
     const districts = [...new Set(crime[k].map((c) => c.district).filter((d): d is string => !!d))];
     const staticScore = scores.reduce((a, b) => a + b, 0) / scores.length;
     let w = 0;
@@ -125,6 +135,11 @@ export async function scoreRoutes(routes: LatLng[][], at: Date): Promise<RouteSc
       staticScore: Math.round(staticScore * 10) / 10,
       crimePenalty: Math.round(crimePenalty * 10) / 10,
       districts,
+      hotspot: {
+        penalty: Math.round(hotspotPenalty * 10) / 10,
+        maxGrade: Math.max(...grades),
+        highMeters: Math.round(grades.filter((g) => g >= HOTSPOT_HIGH_GRADE).length * steps[k]),
+      },
       gapPenalty: Math.round(gapPenalty * 10) / 10,
       score: Math.round(Math.max(0, Math.min(100, staticScore - gapPenalty - realtime.totalPenalty))),
       realtime,
