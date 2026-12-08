@@ -27,6 +27,7 @@ type ScoreResult = {
   bellBonus: number;
   policeBonus: number;
   crimePenalty: number;
+  crime: { district: string; year: number; violent: number; assault: number; penalty: number } | null;
   realtime: Realtime;
 };
 type RouteResult = {
@@ -36,6 +37,8 @@ type RouteResult = {
   extraDistance: number;
   isShortest: boolean;
   staticScore: number;
+  crimePenalty: number;
+  districts: string[];
   gapPenalty: number;
   score: number;
   realtime: Realtime;
@@ -518,6 +521,9 @@ export default function SafetyMap() {
                       <span>경로 지점 평균 (CCTV·보안등·비상벨·파출소)</span>
                       <span>{route.staticScore.toFixed(1)}</span>
                     </div>
+                    <p className="text-gray-400">
+                      └ 자치구 범죄 감점 평균 −{route.crimePenalty.toFixed(1)} 포함 ({route.districts.join('·') || '구 정보 없음'})
+                    </p>
                     <div className="flex justify-between">
                       <span>감시 공백 ({route.gapMeters}m)</span>
                       <span className={route.gapPenalty > 0 ? 'text-red-600' : 'text-gray-400'}>−{route.gapPenalty.toFixed(1)}</span>
@@ -545,6 +551,14 @@ export default function SafetyMap() {
                     <li>보안등 {result.summary.securityLight.count}곳 (100m) · +{result.lightBonus.toFixed(1)}</li>
                     <li>비상벨 {result.summary.safetyBell.count}곳 (100m) · +{result.bellBonus.toFixed(1)}</li>
                     <li>파출소 {result.summary.police.count}곳 (400m) · +{result.policeBonus.toFixed(1)}</li>
+                    {result.crime && (
+                      <li>
+                        {result.crime.district} 범죄 · <span className={result.crime.penalty > 0 ? 'text-red-600' : ''}>−{result.crime.penalty.toFixed(1)}</span>
+                        <span className="block text-xs text-gray-400">
+                          {result.crime.year}년 강력 {result.crime.violent}건 · 폭력 {result.crime.assault.toLocaleString()}건 (경찰청)
+                        </span>
+                      </li>
+                    )}
                   </ul>
                 </section>
                 <section className="text-gray-700">

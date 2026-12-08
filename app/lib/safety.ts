@@ -23,8 +23,9 @@ export const RADIUS_M = {
 } as const;
 
 // 테이블 이름은 이 파일 안의 상수에서만 오므로 SQL injection 위험이 없다.
-const TABLE = {
-  cctv: 'cctv',
+// CCTV 는 보행 안전과 관계있는 목적(생활방범·어린이보호·다목적·차량방범·기타)만 거른 view 를 쓴다
+export const TABLE = {
+  cctv: 'cctv_safety',
   securityLight: 'security_light',
   safetyBell: 'safety_bell',
   police: 'police_station',

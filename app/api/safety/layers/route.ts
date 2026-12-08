@@ -3,16 +3,10 @@
 // - 레이어당 최대 500건 (넘으면 잘림 → 화면에서 확대를 유도)
 // - bounds 한 변이 3km 를 넘으면 400 (너무 넓은 범위는 점이 너무 많음)
 import { sql } from '@/app/lib/db';
+import { TABLE as LAYERS } from '@/app/lib/safety';
 
 const LIMIT = 500;
 const MAX_SIDE_M = 3000;
-
-const LAYERS = {
-  cctv: 'cctv',
-  securityLight: 'security_light',
-  safetyBell: 'safety_bell',
-  police: 'police_station',
-} as const;
 
 export async function GET(request: Request) {
   const p = new URL(request.url).searchParams;

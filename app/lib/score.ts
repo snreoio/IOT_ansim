@@ -1,20 +1,22 @@
 // 고정 안전점수 (0~100).
 //   score = clamp(기본 - 범죄 감점 + CCTV 가산 + 보안등 가산 + 비상벨 가산 + 파출소 가산, 0, 100)
 //   - 가산은 "가장 가까운 거리"(가까울수록 큼)와 "반경 안 개수"(많을수록 큼) 두 가지로 준다
-//   - crimePenalty 는 자치구 범죄 통계로 나중에 채운다 (지금은 0)
-// 가중치는 서울 시가지 무작위 3,001곳의 실제 분포로 정했다 (scripts/calibrate-score.mjs)
-//   반경 안 개수 분포: CCTV(150m) 중앙값 3·상위10% 12대 / 보안등(100m) 61% 지점이 0개·상위10% 26개
-//   → 만점 기준을 상위 10% 수준(CCTV 12대·보안등 25개)으로 두어
-//     낮 기준 하위10% 58 · 중앙값 68 · 상위10% 89 로 고르게 퍼지게 함 (100점에 몰리는 곳 없음)
-//   최대 = 58 + CCTV 22 + 보안등 14 + 비상벨 3 + 파출소 3 = 100
+//   - CCTV 는 보행 안전과 관계있는 목적(생활방범·어린이보호·다목적·차량방범·기타)만 센다 (cctv_safety view)
+//   - crimePenalty 는 자치구 범죄 감점 0~5 (app/lib/crime.ts, 경찰청 2025 강력·폭력범죄)
+// 가중치는 서울 시가지 무작위 2,979곳의 실제 분포로 정했다 (scripts/calibrate-score.mjs)
+//   반경 안 개수 분포: CCTV(150m) 중앙값 2·상위10% 11대 / 보안등(100m) 61% 지점이 0개·상위10% 26개
+//   범죄 감점 평균 1.6
+//   → 만점 기준을 상위 10% 수준(CCTV 11대·보안등 25개)으로 두고 기본점수를 60 으로 해서
+//     낮 기준 하위10% 59 · 중앙값 68 · 상위10% 89 로 고르게 퍼지게 함 (100점에 몰리는 곳 없음)
+//   시설 가산 최대 = CCTV 22 + 보안등 14 + 비상벨 3 + 파출소 3 = 42 (100 을 넘으면 100 으로 자름)
 // 실시간 감점(야간·인적·조용함·날씨)은 realtime 쪽에서 이 점수에서 뺀다.
 import type { SafetySummary } from '@/app/lib/safety';
 import { RADIUS_M } from '@/app/lib/safety';
 
-const BASE_SCORE = 58;
+const BASE_SCORE = 60;
 
 const CCTV_NEAREST_MAX_BONUS = 11;
-const CCTV_DENSITY_CAP_COUNT = 12; // 시가지 상위 10%
+const CCTV_DENSITY_CAP_COUNT = 11; // 시가지 상위 10%
 const CCTV_DENSITY_MAX_BONUS = 11;
 
 const LIGHT_NEAREST_MAX_BONUS = 7;
