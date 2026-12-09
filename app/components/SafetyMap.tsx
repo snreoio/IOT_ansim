@@ -184,6 +184,13 @@ export default function SafetyMap() {
         `&neLat=${ne.getLat().toFixed(5)}&neLng=${ne.getLng().toFixed(5)}&w=${Math.min(w, 1600)}&h=${Math.min(h, 1600)}`,
     );
   }
+  // 지도 확대(-1)·축소(+1). 카카오맵 레벨은 작을수록 확대, 1~14
+  function zoomBy(delta: number) {
+    const map = mapRef.current;
+    if (!map) return;
+    const next = Math.max(1, Math.min(14, map.getLevel() + delta));
+    map.setLevel(next, { animate: { duration: 250 } });
+  }
   // 범죄주의구간 켜기·끄기 (끄면 "이것만 보기"도 함께 끔)
   function toggleCrimeZone(on: boolean) {
     setShowCrimeZone(on);
@@ -555,8 +562,9 @@ export default function SafetyMap() {
         />
       )}
 
-      {/* 지도 오른쪽 위: 범죄주의구간 켜기·끄기, 이것만 보기 */}
-      <div className="absolute right-3 top-3 z-20 w-56 rounded-xl bg-white/95 p-3 text-xs text-gray-800 shadow-lg">
+      {/* 지도 오른쪽 위: 범죄주의구간 켜기·끄기·이것만 보기, 그 아래 확대·축소 버튼 */}
+      <div className="absolute right-3 top-3 z-20 flex flex-col items-end gap-2">
+      <div className="w-56 rounded-xl bg-white/95 p-3 text-xs text-gray-800 shadow-lg">
         <div className="flex items-center gap-2">
           <span className="font-semibold">범죄주의구간</span>
           <button
@@ -588,6 +596,23 @@ export default function SafetyMap() {
             </p>
           </>
         )}
+      </div>
+      <div className="flex flex-col overflow-hidden rounded-xl bg-white/95 shadow-lg">
+        <button
+          onClick={() => zoomBy(-1)}
+          aria-label="지도 확대"
+          className="h-10 w-10 border-b text-xl font-semibold text-gray-800 hover:bg-gray-100 active:bg-gray-200"
+        >
+          +
+        </button>
+        <button
+          onClick={() => zoomBy(1)}
+          aria-label="지도 축소"
+          className="h-10 w-10 text-xl font-semibold text-gray-800 hover:bg-gray-100 active:bg-gray-200"
+        >
+          −
+        </button>
+      </div>
       </div>
 
       <aside className={`absolute inset-x-3 bottom-3 z-10 max-h-[55dvh] overflow-y-auto rounded-xl bg-white/95 p-4 text-sm text-gray-900 shadow-lg sm:inset-x-auto sm:bottom-auto sm:left-3 sm:top-3 sm:max-h-[calc(100dvh-1.5rem)] sm:w-80 ${crimeOnly ? 'hidden' : ''}`}>
