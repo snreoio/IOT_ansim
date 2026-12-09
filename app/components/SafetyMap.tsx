@@ -17,7 +17,7 @@ type LatLng = { lat: number; lng: number };
 type Place = LatLng & { label: string };
 type InfraSummary = { count: number; nearestDistance: number | null };
 type Factor = { penalty: number; available: boolean; note: string };
-type Realtime = { night: Factor; people: Factor; quiet: Factor; weather: Factor; totalPenalty: number };
+type Realtime = { night: Factor; people: Factor; quiet: Factor; dark: Factor; weather: Factor; totalPenalty: number };
 type ScoreResult = {
   score: number; // 최종 = 고정 - 실시간 감점
   staticScore: number;
@@ -50,7 +50,7 @@ type RouteResult = {
   segments: [number, number, number][]; // [위도, 경도, 지점 점수(감시 공백 포함, 실시간 감점 전)]
   timeline: HourPenalty[]; // 0~23시 실시간 감점
 };
-type HourPenalty = { h: number; night: number; people: number; quiet: number; weather: number; total: number };
+type HourPenalty = { h: number; night: number; people: number; quiet: number; dark: number; weather: number; total: number };
 type SearchHit = Place & { address: string };
 
 // 시각 선택: null = 지금(실시간 측정값), 0~23 = 오늘 그 시각 30분 (센서는 최근 7일 같은 시간대 평균)
@@ -95,6 +95,7 @@ const REALTIME_ROWS = [
   { key: 'night', label: '야간' },
   { key: 'people', label: '인적 (S-DoT 유동인구)' },
   { key: 'quiet', label: '조용함 (S-DoT 소음)' },
+  { key: 'dark', label: '어두움 (S-DoT 조도)' },
   { key: 'weather', label: '날씨 (기상청)' },
 ] as const;
 
@@ -799,6 +800,7 @@ function HourList({ p, hour }: { p: HourPenalty; hour: number }) {
     { label: '야간', v: p.night, note: `${hourLabel(hour)} 기준 (해 진 뒤 ×0.6, 23~5시 ×1)` },
     { label: '인적 (S-DoT 유동인구)', v: p.people, note: `경로를 따라 200m 마다 가까운 센서의 최근 7일 ${hour}시대 평균` },
     { label: '조용함 (S-DoT 소음)', v: p.quiet, note: `같은 방식, 소음 ${hour}시대 평균` },
+    { label: '어두움 (S-DoT 조도)', v: p.dark, note: `같은 방식, 밝기(lux) ${hour}시대 평균 · 15lux 이상이면 0` },
     { label: '날씨 (기상청)', v: p.weather, note: '지금 실황을 그대로 적용' },
   ];
   return (

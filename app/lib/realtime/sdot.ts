@@ -75,6 +75,38 @@ export async function collectSdot() {
   };
 }
 
+// ── 필요할 때 바로 수집 ─────────────────────────────────────────────────
+// GitHub Actions 예약 실행(30분마다)은 실제로는 하루 2~3번밖에 안 돌 때가 많다.
+// 그래서 "지금" 점수를 계산할 때 DB 의 최신 기록이 FRESH_MIN 분보다 오래됐으면 그 자리에서 수집한다.
+// (같은 서버 인스턴스에서 1분에 한 번만 확인, 수집 중이면 그 수집을 같이 기다림, 최대 6초)
+const FRESH_MIN = 20;
+let lastCheckAt = 0;
+let refreshing: Promise<void> | null = null;
+
+export async function ensureFreshSdot(): Promise<void> {
+  if (refreshing) return waitAtMost(refreshing, 6000);
+  if (Date.now() - lastCheckAt < 60_000) return;
+  lastCheckAt = Date.now();
+  try {
+    const [row] = await sql<{ age: number | null }[]>`
+      SELECT EXTRACT(EPOCH FROM ((now() AT TIME ZONE 'Asia/Seoul') - MAX(sensed_at))) / 60 AS age
+      FROM sdot_reading WHERE sensed_at > (now() AT TIME ZONE 'Asia/Seoul') - interval '1 day'`;
+    if (row?.age !== null && row?.age !== undefined && Number(row.age) < FRESH_MIN) return;
+  } catch {
+    return;
+  }
+  refreshing = collectSdot()
+    .then(() => undefined)
+    .catch((e) => console.error('on-demand collect error:', e))
+    .finally(() => {
+      refreshing = null;
+    });
+  return waitAtMost(refreshing, 6000);
+}
+
+const waitAtMost = (p: Promise<void>, ms: number) =>
+  Promise.race([p, new Promise<void>((r) => setTimeout(r, ms))]);
+
 export type NearestSensor = {
   serial: string;
   distanceM: number;
@@ -90,6 +122,12 @@ export type NearestSensor = {
 
 const HISTORY_DAYS = 7;
 
+// 어떤 값을 볼지: people = 유동인구 센서의 방문자 수, env = 환경 센서의 소음(dB), illu = 환경 센서의 조도(lux)
+export type SensorValue = 'people' | 'env' | 'illu';
+const sensorKind = (k: SensorValue) => (k === 'people' ? 'people' : 'env');
+const valueColumn = (k: SensorValue) =>
+  k === 'people' ? sql`r.visitor_count` : k === 'illu' ? sql`r.avg_illu` : sql`r.avg_noise`;
+
 export type HourlySensor = {
   serial: string;
   distanceM: number;
@@ -102,13 +140,13 @@ export type HourlySensor = {
  * 센서 찾기 1번 + 시간대 평균 1번, 쿼리 두 번으로 끝난다.
  */
 export async function nearestSensorsByHour(
-  kind: 'people' | 'env',
+  kind: SensorValue,
   points: { lat: number; lng: number }[],
   radiusM: number,
 ): Promise<(HourlySensor | null)[]> {
   if (points.length === 0) return [];
   const pts = JSON.stringify(points.map((p, i) => [i, p.lat, p.lng]));
-  const valueCol = kind === 'people' ? sql`r.visitor_count` : sql`r.avg_noise`;
+  const valueCol = valueColumn(kind);
   const since = sql`(now() AT TIME ZONE 'Asia/Seoul') - make_interval(days => ${HISTORY_DAYS})`;
 
   const nearest = await sql<{ i: number; serial: string | null; dist: number | null }[]>`
@@ -118,7 +156,7 @@ export async function nearestSensorsByHour(
     ),
     cand AS (
       SELECT s.serial, s.geom FROM sdot_sensor s
-      WHERE s.kind = ${kind}
+      WHERE s.kind = ${sensorKind(kind)}
         AND EXISTS (SELECT 1 FROM p WHERE ST_DWithin(s.geom::geography, p.g, ${radiusM}))
         AND EXISTS (SELECT 1 FROM sdot_reading r WHERE r.serial = s.serial AND ${valueCol} IS NOT NULL AND r.sensed_at > ${since})
     )
@@ -159,7 +197,7 @@ export async function nearestSensorsByHour(
  * 반경 안에 값 있는 센서가 없으면 그 좌표는 null.
  */
 export async function nearestReadings(
-  kind: 'people' | 'env',
+  kind: SensorValue,
   points: { lat: number; lng: number }[],
   radiusM: number,
   maxAgeMin: number,
@@ -167,7 +205,7 @@ export async function nearestReadings(
 ): Promise<(NearestSensor | null)[]> {
   if (points.length === 0) return [];
   const pts = JSON.stringify(points.map((p, i) => [i, p.lat, p.lng]));
-  const valueCol = kind === 'people' ? sql`r.visitor_count` : sql`r.avg_noise`;
+  const valueCol = valueColumn(kind);
   // sensed_at 은 한국 시간 그대로 저장돼 있으므로 "지금"도 한국 시간으로 비교
   const nowKst = sql`(now() AT TIME ZONE 'Asia/Seoul')`;
   const since = sql`${nowKst} - make_interval(days => ${HISTORY_DAYS})`;
@@ -194,7 +232,7 @@ export async function nearestReadings(
     ),
     cand AS (
       SELECT s.serial, s.geom FROM sdot_sensor s
-      WHERE s.kind = ${kind} AND EXISTS (SELECT 1 FROM p WHERE ST_DWithin(s.geom::geography, p.g, ${radiusM}))
+      WHERE s.kind = ${sensorKind(kind)} AND EXISTS (SELECT 1 FROM p WHERE ST_DWithin(s.geom::geography, p.g, ${radiusM}))
     ),
     v AS (${values}),
     u AS (
