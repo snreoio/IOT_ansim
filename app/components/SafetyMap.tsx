@@ -160,12 +160,21 @@ export default function SafetyMap() {
   // 범죄주의구간 겹쳐 보기: 지도 화면 범위의 이미지를 서버(/api/crime-zone/image)에서 받아 지도 위에 덮음
   const [showCrimeZone, setShowCrimeZone] = useState(false);
   const [crimeImg, setCrimeImg] = useState<string | null>(null);
+  const [crimeTooFar, setCrimeTooFar] = useState(false); // 너무 축소해서 범죄주의구간을 못 그리는 상태
+  // "이것만 보기": 시설 점·경로·패널을 숨기고 범죄주의구간만 크게 본다
+  const [crimeOnly, setCrimeOnly] = useState(false);
+  const crimeOnlyRef = useRef(false);
   const onMapIdle = useRef<() => void>(() => {});
   onMapIdle.current = () => updateCrimeImg(showCrimeZone);
   function updateCrimeImg(show: boolean) {
     const map = mapRef.current;
-    if (!show || !map || !mapEl.current) return setCrimeImg(null);
-    if (map.getLevel() > CRIME_ZONE_MAX_LEVEL) return setCrimeImg(null);
+    if (!show || !map || !mapEl.current) {
+      setCrimeTooFar(false);
+      return setCrimeImg(null);
+    }
+    const far = map.getLevel() > CRIME_ZONE_MAX_LEVEL;
+    setCrimeTooFar(far);
+    if (far) return setCrimeImg(null);
     const b = map.getBounds();
     const sw = b.getSouthWest();
     const ne = b.getNorthEast();
@@ -174,6 +183,17 @@ export default function SafetyMap() {
       `/api/crime-zone/image?swLat=${sw.getLat().toFixed(5)}&swLng=${sw.getLng().toFixed(5)}` +
         `&neLat=${ne.getLat().toFixed(5)}&neLng=${ne.getLng().toFixed(5)}&w=${Math.min(w, 1600)}&h=${Math.min(h, 1600)}`,
     );
+  }
+  // 범죄주의구간 켜기·끄기 (끄면 "이것만 보기"도 함께 끔)
+  function toggleCrimeZone(on: boolean) {
+    setShowCrimeZone(on);
+    updateCrimeImg(on);
+    if (!on) setCrimeOnlyMode(false);
+  }
+  function setCrimeOnlyMode(on: boolean) {
+    crimeOnlyRef.current = on;
+    setCrimeOnly(on);
+    if (mapRef.current) drawLayers(mapRef.current); // 시설 점을 지우거나 다시 그림
   }
   const [mode, setMode] = useState<'route' | 'point'>('route');
   // 시각: 슬라이더는 바로 바뀌고(경로 점수·색은 받아 둔 24시간 감점으로 즉시 계산),
@@ -295,6 +315,7 @@ export default function SafetyMap() {
     const { maps } = window.kakao;
     layerShapes.current.forEach((s) => s.setMap(null));
     layerShapes.current = [];
+    if (crimeOnlyRef.current) return; // 범죄주의구간만 보는 중
     if (map.getLevel() > SHOW_LAYERS_MAX_LEVEL) {
       setHint('지도를 확대하면 CCTV·보안등·비상벨 위치가 보여요');
       return;
@@ -356,7 +377,7 @@ export default function SafetyMap() {
     const { maps } = window.kakao;
     const map = mapRef.current;
     const place = (ref: { current: any }, p: Place | null, text: string, color: string) => {
-      if (!p || mode !== 'route') return ref.current?.setMap(null);
+      if (!p || mode !== 'route' || crimeOnly) return ref.current?.setMap(null);
       if (!ref.current) ref.current = new maps.CustomOverlay({ content: pinHtml(text, color), yAnchor: 1, zIndex: 10 });
       ref.current.setPosition(new maps.LatLng(p.lat, p.lng));
       ref.current.setMap(map);
@@ -364,7 +385,7 @@ export default function SafetyMap() {
     place(originPin, origin, '출발', '#111827');
     place(destPin, dest, '도착', '#dc2626');
     if (mode === 'route' && origin && !dest) map.panTo(new maps.LatLng(origin.lat, origin.lng));
-  }, [ready, origin, dest, mode]);
+  }, [ready, origin, dest, mode, crimeOnly]);
 
   // 5) 출발·도착이 정해지면 경로 받기
   useEffect(() => {
@@ -392,7 +413,7 @@ export default function SafetyMap() {
     const map = mapRef.current;
     routeShapes.current.forEach((s) => s.setMap(null));
     routeShapes.current = [];
-    if (!routes || mode !== 'route') return;
+    if (!routes || mode !== 'route' || crimeOnly) return;
 
     const order = routes.map((_, i) => i).filter((i) => i !== selected).concat(selected);
     const addLine = (opts: any, i: number) => {
@@ -448,7 +469,7 @@ export default function SafetyMap() {
     });
     weak.setMap(map);
     routeShapes.current.push(weak);
-  }, [ready, routes, selected, mode, hour]);
+  }, [ready, routes, selected, mode, hour, crimeOnly]);
 
   // 새 경로를 받으면 전체가 보이게 (왼쪽 패널만큼 여백)
   useEffect(() => {
@@ -465,11 +486,11 @@ export default function SafetyMap() {
   useEffect(() => {
     if (!ready) return;
     const { maps } = window.kakao;
-    if (mode !== 'point') return pickMarker.current?.setMap(null);
+    if (mode !== 'point' || crimeOnly) return pickMarker.current?.setMap(null);
     if (!pickMarker.current) pickMarker.current = new maps.Marker();
     pickMarker.current.setPosition(new maps.LatLng(picked.lat, picked.lng));
     pickMarker.current.setMap(mapRef.current);
-  }, [ready, picked, mode]);
+  }, [ready, picked, mode, crimeOnly]);
 
   useEffect(() => {
     if (!scoreKey) return;
@@ -530,11 +551,46 @@ export default function SafetyMap() {
         <img
           src={crimeImg}
           alt=""
-          className="pointer-events-none absolute inset-0 z-[1] h-full w-full opacity-80 mix-blend-multiply"
+          className={`pointer-events-none absolute inset-0 z-[1] h-full w-full mix-blend-multiply ${crimeOnly ? 'opacity-100' : 'opacity-80'}`}
         />
       )}
 
-      <aside className="absolute inset-x-3 bottom-3 z-10 max-h-[55dvh] overflow-y-auto rounded-xl bg-white/95 p-4 text-sm text-gray-900 shadow-lg sm:inset-x-auto sm:bottom-auto sm:left-3 sm:top-3 sm:max-h-[calc(100dvh-1.5rem)] sm:w-80">
+      {/* 지도 오른쪽 위: 범죄주의구간 켜기·끄기, 이것만 보기 */}
+      <div className="absolute right-3 top-3 z-20 w-56 rounded-xl bg-white/95 p-3 text-xs text-gray-800 shadow-lg">
+        <div className="flex items-center gap-2">
+          <span className="font-semibold">범죄주의구간</span>
+          <button
+            role="switch"
+            aria-checked={showCrimeZone}
+            aria-label="범죄주의구간 지도에 표시"
+            onClick={() => toggleCrimeZone(!showCrimeZone)}
+            className={`ml-auto relative h-5 w-9 rounded-full transition ${showCrimeZone ? 'bg-red-600' : 'bg-gray-300'}`}
+          >
+            <span className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow transition ${showCrimeZone ? 'left-[18px]' : 'left-0.5'}`} />
+          </button>
+        </div>
+        {showCrimeZone && (
+          <>
+            <div className="mt-2 flex items-center gap-1 text-[11px] text-gray-500">
+              <span>1등급</span>
+              <span className="h-2 flex-1 rounded" style={{ background: 'linear-gradient(to right, #ffffb2, #fd9b43, #bd0026)' }} />
+              <span>10등급</span>
+            </div>
+            <button
+              onClick={() => setCrimeOnlyMode(!crimeOnly)}
+              className={`mt-2 w-full rounded-md border px-2 py-1 ${crimeOnly ? 'border-gray-900 bg-gray-900 text-white' : 'hover:bg-gray-50'}`}
+            >
+              {crimeOnly ? '← 돌아가기 (경로·패널 다시 보기)' : '이것만 보기'}
+            </button>
+            {crimeTooFar && <p className="mt-1 text-[11px] text-blue-700">지도를 조금 확대하면 보여요</p>}
+            <p className="mt-1 text-[11px] leading-snug text-gray-400">
+              경찰청 5대 범죄 밀도(생활안전지도). 등급이 높다고 지금 위험하다는 뜻은 아니에요
+            </p>
+          </>
+        )}
+      </div>
+
+      <aside className={`absolute inset-x-3 bottom-3 z-10 max-h-[55dvh] overflow-y-auto rounded-xl bg-white/95 p-4 text-sm text-gray-900 shadow-lg sm:inset-x-auto sm:bottom-auto sm:left-3 sm:top-3 sm:max-h-[calc(100dvh-1.5rem)] sm:w-80 ${crimeOnly ? 'hidden' : ''}`}>
         <div className="flex items-baseline justify-between">
           <h1 className="text-lg font-bold">안심길</h1>
           <div className="flex gap-1 rounded-lg bg-gray-100 p-1 text-xs">
@@ -767,27 +823,6 @@ export default function SafetyMap() {
             </span>
           ))}
         </div>
-        <label className="mt-2 flex items-center gap-2 text-xs text-gray-700">
-          <input
-            type="checkbox"
-            checked={showCrimeZone}
-            onChange={(e) => {
-              setShowCrimeZone(e.target.checked);
-              updateCrimeImg(e.target.checked);
-            }}
-          />
-          범죄주의구간 보기
-          <span
-            className="h-2 w-16 rounded"
-            style={{ background: 'linear-gradient(to right, #ffffb2, #fd9b43, #bd0026)' }}
-          />
-          <span className="text-gray-400">1~10등급</span>
-        </label>
-        {showCrimeZone && (
-          <p className="mt-1 text-xs text-gray-400">
-            경찰청 5대 범죄 밀도(생활안전지도). 등급이 높다고 지금 위험하다는 뜻은 아니에요
-          </p>
-        )}
         <p className="mt-2 text-xs text-gray-400">{hint}</p>
       </aside>
     </div>
