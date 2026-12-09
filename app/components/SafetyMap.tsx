@@ -202,8 +202,6 @@ export default function SafetyMap() {
       if (next >= 23) setPlaying(false);
     }, 600);
     return () => clearInterval(t);
-    // changeHour 는 ref 만 읽으므로 다시 만들 필요 없음
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [playing]);
 
   // 지점 점수: 응답을 요청 키와 함께 저장 → 키가 다르면 "계산 중"
