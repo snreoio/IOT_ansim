@@ -4,7 +4,7 @@
 //   길 찾기 : 내 위치 → 목적지(검색 또는 지도 클릭) 도보 경로를 여러 개 그리고 경로별 안전점수로 비교
 //   지점 점수 : 지도를 클릭한 지점의 안전점수
 // 지도를 확대하면 CCTV·보안등·비상벨·파출소 위치를 점으로 함께 보여준다.
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 
 /* eslint-disable @typescript-eslint/no-explicit-any -- 카카오맵 SDK 는 타입 정의가 없음 */
 declare global {
@@ -47,12 +47,49 @@ type RouteResult = {
   gapMeters: number;
   weakest: LatLng & { score: number };
   along: { cctv: number; securityLight: number; safetyBell: number };
+  segments: [number, number, number][]; // [위도, 경도, 지점 점수(감시 공백 포함, 실시간 감점 전)]
+  timeline: HourPenalty[]; // 0~23시 실시간 감점
 };
+type HourPenalty = { h: number; night: number; people: number; quiet: number; weather: number; total: number };
 type SearchHit = Place & { address: string };
 
-// 시연용 시각 선택: 지금 / 오늘 밤 11시 30분 (한국 시간)
-type TimeMode = 'now' | 'tonight';
-const tonightIso = () => `${new Date(Date.now() + 9 * 3600_000).toISOString().slice(0, 10)}T23:30:00+09:00`;
+// 시각 선택: null = 지금(실시간 측정값), 0~23 = 오늘 그 시각 30분 (센서는 최근 7일 같은 시간대 평균)
+const kstNowHour = () => new Date(Date.now() + 9 * 3600_000).getUTCHours();
+const hourIso = (h: number) =>
+  `${new Date(Date.now() + 9 * 3600_000).toISOString().slice(0, 10)}T${String(h).padStart(2, '0')}:30:00+09:00`;
+const hourLabel = (h: number) => `${String(h).padStart(2, '0')}:30`;
+// 지금 몇 시인지: 서버에서 미리 그릴 때는 모르므로(null) 브라우저에서만 읽고, 1분마다 갱신
+const subscribeMinute = (cb: () => void) => {
+  const t = setInterval(cb, 60_000);
+  return () => clearInterval(t);
+};
+
+// 고른 시각에 가장 점수가 높은 경로 (같으면 짧은 것)
+function bestRouteIndex(rs: RouteResult[], hour: number | null) {
+  let best = 0;
+  rs.forEach((r, i) => {
+    const a = routeScoreAt(r, hour), b = routeScoreAt(rs[best], hour);
+    if (a > b || (a === b && r.distance < rs[best].distance)) best = i;
+  });
+  return best;
+}
+
+// 경로 구간 색: 점수 구간별 5단계 (초록 = 안전, 빨강 = 위험)
+const SEG_COLORS = [
+  { min: 80, color: '#16a34a', label: '80+' },
+  { min: 70, color: '#65a30d', label: '70' },
+  { min: 60, color: '#ca8a04', label: '60' },
+  { min: 50, color: '#ea580c', label: '50' },
+  { min: -Infinity, color: '#dc2626', label: '50 미만' },
+];
+const segColor = (v: number) => SEG_COLORS.find((c) => v >= c.min)!.color;
+
+// 시각에 따른 경로 점수: 지금이면 서버가 준 값, 아니면 구간 점수 평균 − 그 시간 감점
+function routeScoreAt(r: RouteResult, hour: number | null) {
+  if (hour === null) return r.score;
+  const avg = r.segments.reduce((a, s) => a + s[2], 0) / r.segments.length;
+  return Math.round(Math.max(0, Math.min(100, avg - r.timeline[hour].total)));
+}
 
 const REALTIME_ROWS = [
   { key: 'night', label: '야간' },
@@ -138,11 +175,40 @@ export default function SafetyMap() {
     );
   }
   const [mode, setMode] = useState<'route' | 'point'>('route');
-  const [timeMode, setTimeMode] = useState<TimeMode>('now');
+  // 시각: 슬라이더는 바로 바뀌고(경로 점수·색은 받아 둔 24시간 감점으로 즉시 계산),
+  // 지점 점수는 서버에 다시 물어야 하므로 슬라이더가 0.4초 멈춘 뒤의 값(pointHour)으로만 요청
+  const [hour, setHour] = useState<number | null>(null);
+  const [pointHour, setPointHour] = useState<number | null>(null);
+  const [playing, setPlaying] = useState(false);
+  const nowHour = useSyncExternalStore(subscribeMinute, kstNowHour, () => null);
+  useEffect(() => {
+    const t = setTimeout(() => setPointHour(hour), 400);
+    return () => clearTimeout(t);
+  }, [hour]);
+  // 시각을 바꾸면 그 시각의 추천 경로를 자동으로 고른다 (재생 중에 추천이 바뀌는 게 지도에서 보이도록)
+  const routesRef = useRef<RouteResult[] | null>(null);
+  const hourRef = useRef<number | null>(null);
+  function changeHour(h: number | null) {
+    hourRef.current = h;
+    setHour(h);
+    if (routesRef.current) setSelected(bestRouteIndex(routesRef.current, h));
+  }
+  // ▶ 재생: 0.6초마다 한 시간씩, 23시에서 멈춤
+  useEffect(() => {
+    if (!playing) return;
+    const t = setInterval(() => {
+      const next = Math.min(23, (hourRef.current ?? kstNowHour()) + 1);
+      changeHour(next);
+      if (next >= 23) setPlaying(false);
+    }, 600);
+    return () => clearInterval(t);
+    // changeHour 는 ref 만 읽으므로 다시 만들 필요 없음
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [playing]);
 
   // 지점 점수: 응답을 요청 키와 함께 저장 → 키가 다르면 "계산 중"
   const [picked, setPicked] = useState<LatLng>(SEOUL_CITY_HALL);
-  const scoreKey = mode === 'point' ? `${picked.lat},${picked.lng}|${timeMode}` : null;
+  const scoreKey = mode === 'point' ? `${picked.lat},${picked.lng}|${pointHour ?? 'now'}` : null;
   const [scoreRes, setScoreRes] = useState<{ key: string; result: ScoreResult | null } | null>(null);
   const result = scoreRes?.key === scoreKey ? scoreRes.result : null;
   const loading = scoreKey !== null && scoreRes?.key !== scoreKey;
@@ -155,10 +221,13 @@ export default function SafetyMap() {
   const [query, setQuery] = useState('');
   const [hits, setHits] = useState<SearchHit[] | null>(null);
   const [selected, setSelected] = useState(0);
-  const routeKey =
-    origin && dest && mode === 'route' ? `${origin.lat},${origin.lng}|${dest.lat},${dest.lng}|${timeMode}` : null;
+  // 경로는 출발·도착이 바뀔 때만 다시 받는다 (시각은 받아 둔 24시간 감점으로 화면에서 계산)
+  const routeKey = origin && dest && mode === 'route' ? `${origin.lat},${origin.lng}|${dest.lat},${dest.lng}` : null;
   const [routeRes, setRouteRes] = useState<{ key: string; routes: RouteResult[] | null; error: string | null } | null>(null);
   const routes = routeRes?.key === routeKey ? routeRes.routes : null;
+  useEffect(() => {
+    routesRef.current = routes;
+  }, [routes]);
   const routeError = routeRes?.key === routeKey ? routeRes.error : null;
   const routeLoading = routeKey !== null && routeRes?.key !== routeKey;
 
@@ -210,7 +279,8 @@ export default function SafetyMap() {
         };
         const qFrom = parse(q.get('from'), q.get('fromName') || '링크로 정한 출발지');
         const qTo = parse(q.get('to'), q.get('toName') || '링크로 정한 목적지');
-        if (q.get('time') === 'tonight') setTimeMode('tonight');
+        if (q.get('time') === 'tonight') changeHour(23);
+        else if (/^\d{1,2}$/.test(q.get('time') ?? '') && Number(q.get('time')) < 24) changeHour(Number(q.get('time')));
         if (qTo) setDest(qTo);
         if (qFrom) setOrigin(qFrom);
         else locateMe();
@@ -300,16 +370,15 @@ export default function SafetyMap() {
   // 5) 출발·도착이 정해지면 경로 받기
   useEffect(() => {
     if (!routeKey) return;
-    const [from, to, time] = routeKey.split('|');
+    const [from, to] = routeKey.split('|');
     let cancelled = false;
-    const at = time === 'tonight' ? `&at=${encodeURIComponent(tonightIso())}` : '';
-    fetch(`/api/route?from=${from}&to=${to}${at}`)
+    fetch(`/api/route?from=${from}&to=${to}`)
       .then(async (r) => {
         const json = await r.json();
         if (!r.ok) throw new Error(json.error ?? '경로를 받지 못했어요');
         if (cancelled) return;
         setRouteRes({ key: routeKey, routes: json.routes, error: null });
-        setSelected(0);
+        setSelected(bestRouteIndex(json.routes, hourRef.current));
       })
       .catch((e) => !cancelled && setRouteRes({ key: routeKey, routes: null, error: e.message }));
     return () => {
@@ -327,28 +396,48 @@ export default function SafetyMap() {
     if (!routes || mode !== 'route') return;
 
     const order = routes.map((_, i) => i).filter((i) => i !== selected).concat(selected);
-    for (const i of order) {
-      const path = routes[i].coords.map(([lat, lng]) => new maps.LatLng(lat, lng));
-      const on = i === selected;
-      if (on) {
-        const outline = new maps.Polyline({ path, strokeWeight: 11, strokeColor: '#ffffff', strokeOpacity: 0.95, zIndex: 3 });
-        outline.setMap(map);
-        routeShapes.current.push(outline);
-      }
-      const line = new maps.Polyline({
-        path,
-        strokeWeight: on ? 7 : 5,
-        strokeColor: ROUTE_COLORS[i % ROUTE_COLORS.length],
-        strokeOpacity: on ? 1 : 0.55,
-        strokeStyle: on ? 'solid' : 'shortdash',
-        zIndex: on ? 4 : 2,
-      });
+    const addLine = (opts: any, i: number) => {
+      const line = new maps.Polyline(opts);
       maps.event.addListener(line, 'click', () => {
         ignoreMapClickUntil.current = Date.now() + 300;
         setSelected(i);
       });
       line.setMap(map);
       routeShapes.current.push(line);
+    };
+    for (const i of order) {
+      const r = routes[i];
+      const path = r.coords.map(([lat, lng]) => new maps.LatLng(lat, lng));
+      if (i !== selected) {
+        // 고르지 않은 경로: 경로 색 점선
+        addLine({ path, strokeWeight: 5, strokeColor: ROUTE_COLORS[i % ROUTE_COLORS.length], strokeOpacity: 0.55, strokeStyle: 'shortdash', zIndex: 2 }, i);
+        continue;
+      }
+      // 고른 경로: 흰 테두리 + 구간마다 점수 색 (실제 도로 모양을 따라, 가장 가까운 샘플 지점의 점수로)
+      addLine({ path, strokeWeight: 12, strokeColor: '#ffffff', strokeOpacity: 0.95, zIndex: 3 }, i);
+      const penalty = hour === null ? r.realtime.totalPenalty : r.timeline[hour].total;
+      const n = r.segments.length;
+      const dist = (a: [number, number], b: [number, number]) => {
+        const kx = 111_320 * Math.cos((a[0] * Math.PI) / 180);
+        return Math.hypot((b[0] - a[0]) * 111_320, (b[1] - a[1]) * kx);
+      };
+      const cum = [0];
+      for (let k = 1; k < r.coords.length; k++) cum.push(cum[k - 1] + dist(r.coords[k - 1], r.coords[k]));
+      const step = cum[cum.length - 1] / Math.max(1, n - 1);
+      let run: any[] = [path[0]];
+      let runColor = '';
+      for (let k = 1; k < r.coords.length; k++) {
+        const mid = (cum[k - 1] + cum[k]) / 2;
+        const idx = Math.min(n - 1, Math.round(mid / step));
+        const color = segColor(r.segments[idx][2] - penalty);
+        if (runColor && color !== runColor) {
+          addLine({ path: run, strokeWeight: 8, strokeColor: runColor, strokeOpacity: 1, zIndex: 4 }, i);
+          run = [path[k - 1]];
+        }
+        runColor = color;
+        run.push(path[k]);
+      }
+      if (run.length > 1) addLine({ path: run, strokeWeight: 8, strokeColor: runColor, strokeOpacity: 1, zIndex: 4 }, i);
     }
     // 고른 경로의 가장 취약한 지점
     const w = routes[selected].weakest;
@@ -360,7 +449,7 @@ export default function SafetyMap() {
     });
     weak.setMap(map);
     routeShapes.current.push(weak);
-  }, [ready, routes, selected, mode]);
+  }, [ready, routes, selected, mode, hour]);
 
   // 새 경로를 받으면 전체가 보이게 (왼쪽 패널만큼 여백)
   useEffect(() => {
@@ -386,7 +475,7 @@ export default function SafetyMap() {
   useEffect(() => {
     if (!scoreKey) return;
     let cancelled = false;
-    const at = timeMode === 'tonight' ? `&at=${encodeURIComponent(tonightIso())}` : '';
+    const at = pointHour === null ? '' : `&at=${encodeURIComponent(hourIso(pointHour))}`;
     fetch(`/api/safety/score?lat=${picked.lat}&lng=${picked.lng}${at}`)
       .then((r) => r.json())
       .then((json) => !cancelled && setScoreRes({ key: scoreKey, result: json }))
@@ -394,7 +483,7 @@ export default function SafetyMap() {
     return () => {
       cancelled = true;
     };
-    // scoreKey 가 picked·timeMode 를 모두 담고 있음
+    // scoreKey 가 picked·pointHour 를 모두 담고 있음
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [scoreKey]);
 
@@ -428,6 +517,10 @@ export default function SafetyMap() {
   }
 
   const route = routes?.[selected];
+  // 고른 시각의 점수로 다시 줄 세움 (경로 색은 경로마다 고정)
+  const ranked = routes
+    ?.map((r, i) => ({ r, i, score: routeScoreAt(r, hour) }))
+    .sort((a, b) => b.score - a.score || a.r.distance - b.r.distance);
 
   return (
     <div className="relative h-dvh w-full">
@@ -458,16 +551,48 @@ export default function SafetyMap() {
           </div>
         </div>
 
-        <div className="mt-3 flex gap-1 rounded-lg bg-gray-100 p-1 text-xs">
-          {(['now', 'tonight'] as const).map((m) => (
+        {/* 시각: 지금 / 밤 11:30 빠른 버튼 + 0~23시 슬라이더 + 재생 */}
+        <div className="mt-3 rounded-lg bg-gray-100 p-2 text-xs">
+          <div className="flex items-center gap-1">
             <button
-              key={m}
-              onClick={() => setTimeMode(m)}
-              className={`flex-1 rounded-md px-2 py-1 ${timeMode === m ? 'bg-white font-semibold shadow' : 'text-gray-500'}`}
+              onClick={() => { setPlaying(false); changeHour(null); }}
+              className={`rounded-md px-2 py-1 ${hour === null ? 'bg-white font-semibold shadow' : 'text-gray-500'}`}
             >
-              {m === 'now' ? '지금' : '오늘 밤 11:30'}
+              지금
             </button>
-          ))}
+            <button
+              onClick={() => { setPlaying(false); changeHour(23); }}
+              className={`rounded-md px-2 py-1 ${hour === 23 ? 'bg-white font-semibold shadow' : 'text-gray-500'}`}
+            >
+              밤 11:30
+            </button>
+            <button
+              onClick={() => {
+                if (playing) return setPlaying(false);
+                if (hour === null || hour >= 23) changeHour(0);
+                setPlaying(true);
+              }}
+              aria-label={playing ? '하루 재생 멈춤' : '하루 재생'}
+              className="rounded-md px-2 py-1 text-gray-700 hover:bg-white"
+            >
+              {playing ? '⏸ 멈춤' : '▶ 하루 재생'}
+            </button>
+            <span className="ml-auto font-semibold text-gray-900">{hour === null ? '지금 (실시간)' : `오늘 ${hourLabel(hour)}`}</span>
+          </div>
+          <input
+            type="range"
+            min={0}
+            max={23}
+            step={1}
+            value={hour ?? nowHour ?? 0}
+            onChange={(e) => { setPlaying(false); changeHour(Number(e.target.value)); }}
+            aria-label="시각 선택"
+            className="mt-2 w-full accent-gray-900"
+          />
+          <div className="flex justify-between text-[10px] text-gray-400">
+            <span>0시</span><span>6시</span><span>12시</span><span>18시</span><span>23시</span>
+          </div>
+          {hour !== null && <p className="mt-1 text-[11px] text-gray-500">센서 값은 최근 7일 같은 시간대 평균</p>}
         </div>
 
         {mode === 'route' ? (
@@ -535,7 +660,7 @@ export default function SafetyMap() {
                     ? '최단 경로보다 20% 넘게 돌아가는 길은 빼고, 안전점수 높은 순으로 보여줘요'
                     : '다른 길은 최단 경로보다 20% 넘게 돌아가거나 거의 같은 길이라 하나만 보여줘요'}
                 </p>
-                {routes.map((r, i) => (
+                {ranked!.map(({ r, i, score }, rank) => (
                   <button
                     key={i}
                     onClick={() => setSelected(i)}
@@ -543,9 +668,9 @@ export default function SafetyMap() {
                   >
                     <div className="flex items-center gap-2">
                       <span className="h-3 w-3 shrink-0 rounded-full" style={{ background: ROUTE_COLORS[i % ROUTE_COLORS.length] }} />
-                      <span className={`text-xl font-bold ${scoreColor(r.score)}`}>{r.score}</span>
+                      <span className={`text-xl font-bold ${scoreColor(score)}`}>{score}</span>
                       <span className="text-xs text-gray-400">점</span>
-                      {i === 0 && <span className="rounded bg-green-100 px-1.5 text-xs font-semibold text-green-700">추천</span>}
+                      {rank === 0 && <span className="rounded bg-green-100 px-1.5 text-xs font-semibold text-green-700">추천</span>}
                       {r.isShortest && <span className="rounded bg-gray-200 px-1.5 text-xs text-gray-700">최단</span>}
                       <span className="ml-auto text-right text-xs text-gray-600">
                         {km(r.distance)} · {r.minutes}분
@@ -560,6 +685,17 @@ export default function SafetyMap() {
                     </p>
                   </button>
                 ))}
+
+                {/* 고른 경로의 구간 색 범례 */}
+                <div className="flex items-center gap-1 text-[11px] text-gray-500">
+                  <span>구간 색</span>
+                  {SEG_COLORS.map((c) => (
+                    <span key={c.label} className="flex items-center gap-0.5">
+                      <span className="inline-block h-1.5 w-4 rounded" style={{ background: c.color }} />
+                      {c.label}
+                    </span>
+                  ))}
+                </div>
 
                 {route && (
                   <section className="rounded-lg bg-gray-50 p-2 text-xs text-gray-700">
@@ -579,7 +715,7 @@ export default function SafetyMap() {
                       <span>감시 공백 ({route.gapMeters}m)</span>
                       <span className={route.gapPenalty > 0 ? 'text-red-600' : 'text-gray-400'}>−{route.gapPenalty.toFixed(1)}</span>
                     </div>
-                    <RealtimeList realtime={route.realtime} />
+                    {hour === null ? <RealtimeList realtime={route.realtime} /> : <HourList p={route.timeline[hour]} hour={hour} />}
                   </section>
                 )}
               </div>
@@ -656,6 +792,32 @@ export default function SafetyMap() {
         <p className="mt-2 text-xs text-gray-400">{hint}</p>
       </aside>
     </div>
+  );
+}
+
+// 슬라이더로 고른 시각의 경로 실시간 감점 (서버가 미리 계산해 준 24시간 값)
+function HourList({ p, hour }: { p: HourPenalty; hour: number }) {
+  const rows = [
+    { label: '야간', v: p.night, note: `${hourLabel(hour)} 기준 (해 진 뒤 ×0.6, 23~5시 ×1)` },
+    { label: '인적 (S-DoT 유동인구)', v: p.people, note: `경로를 따라 200m 마다 가까운 센서의 최근 7일 ${hour}시대 평균` },
+    { label: '조용함 (S-DoT 소음)', v: p.quiet, note: `같은 방식, 소음 ${hour}시대 평균` },
+    { label: '날씨 (기상청)', v: p.weather, note: '지금 실황을 그대로 적용' },
+  ];
+  return (
+    <>
+      <h3 className="mt-2 font-semibold text-gray-900">실시간 감점 −{p.total.toFixed(1)} <span className="font-normal text-gray-400">({hourLabel(hour)})</span></h3>
+      <ul className="mt-1 space-y-1">
+        {rows.map((row) => (
+          <li key={row.label}>
+            <div className="flex justify-between">
+              <span>{row.label}</span>
+              <span className={row.v > 0 ? 'text-red-600' : 'text-gray-400'}>−{row.v.toFixed(1)}</span>
+            </div>
+            <p className="text-xs text-gray-400">{row.note}</p>
+          </li>
+        ))}
+      </ul>
+    </>
   );
 }
 

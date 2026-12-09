@@ -8,7 +8,7 @@
 import { sql } from '@/app/lib/db';
 import { RADIUS_M, type SafetySummary } from '@/app/lib/safety';
 import { calculateStaticScore } from '@/app/lib/score';
-import { realtimeAlong, type Realtime } from '@/app/lib/realtime';
+import { realtimeAlong, realtimeTimeline, type HourPenalty, type Realtime } from '@/app/lib/realtime';
 import { polylineLength, samplePolyline, type LatLng } from '@/app/lib/route/geo';
 import { crimeGrades, HOTSPOT_PENALTY_PER_GRADE } from '@/app/lib/crime-grid';
 
@@ -34,6 +34,10 @@ export type RouteScore = {
   gapMeters: number;
   weakest: LatLng & { score: number };
   along: { cctv: number; securityLight: number; safetyBell: number };
+  // 경로를 따라 [위도, 경도, 지점 점수(감시 공백 감점 포함, 실시간 감점 전)] — 화면에서 구간 색칠
+  segments: [number, number, number][];
+  // 0~23시 실시간 감점 — 화면의 시간 슬라이더가 이 값으로 점수를 바로 다시 계산
+  timeline: HourPenalty[];
 };
 
 type Row = {
@@ -105,12 +109,15 @@ async function alongCounts(coords: LatLng[]) {
 export async function scoreRoutes(routes: LatLng[][], at: Date): Promise<RouteScore[]> {
   const steps = routes.map((c) => Math.max(MIN_STEP_M, polylineLength(c) / MAX_SAMPLES));
   const samples = routes.map((c, k) => samplePolyline(c, steps[k]));
-  const [{ byRoute: summaries, crime }, hotspots, along, realtimes] = await Promise.all([
+  const sensorPoints = routes.map((c) => samplePolyline(c, REALTIME_STEP_M));
+  const [{ byRoute: summaries, crime }, hotspots, along, realtimes, timelines] = await Promise.all([
     sampleSummaries(samples),
     Promise.all(samples.map(crimeGrades)),
     Promise.all(routes.map(alongCounts)),
     // 인적·조용함은 경로를 따라 200m 마다 가장 가까운 센서로 (경로마다 다른 센서를 지나면 감점이 달라짐)
-    Promise.all(routes.map((c) => realtimeAlong(samplePolyline(c, REALTIME_STEP_M), at))),
+    Promise.all(sensorPoints.map((pts) => realtimeAlong(pts, at))),
+    // 시간 슬라이더용 0~23시 감점 (화면에서 시각을 바꿀 때 다시 요청하지 않도록 한 번에)
+    Promise.all(sensorPoints.map((pts) => realtimeTimeline(pts, at))),
   ]);
 
   return routes.map((_, k) => {
@@ -125,10 +132,17 @@ export async function scoreRoutes(routes: LatLng[][], at: Date): Promise<RouteSc
     const staticScore = scores.reduce((a, b) => a + b, 0) / scores.length;
     let w = 0;
     scores.forEach((s, i) => { if (s < scores[w]) w = i; });
-    const gapCount = summaries[k].filter((s) =>
+    const isGap = summaries[k].map((s) =>
       (s.securityLight.nearestDistance === null || s.securityLight.nearestDistance > GAP_LIGHT_M) &&
       (s.cctv.nearestDistance === null || s.cctv.nearestDistance > GAP_CCTV_M),
-    ).length;
+    );
+    const gapCount = isGap.filter(Boolean).length;
+    // 구간 색칠용 지점 점수: 지점 점수 − (감시 공백 지점이면 10). 평균 − 실시간 감점 = 경로 점수가 되도록 맞춤
+    const segs: [number, number, number][] = pts.map((p, i) => [
+      Math.round(p.lat * 1e6) / 1e6,
+      Math.round(p.lng * 1e6) / 1e6,
+      Math.round((scores[i] - (isGap[i] ? GAP_PENALTY_MAX : 0)) * 10) / 10,
+    ]);
     const realtime = realtimes[k];
     const gapPenalty = GAP_PENALTY_MAX * (gapCount / scores.length);
     return {
@@ -146,6 +160,8 @@ export async function scoreRoutes(routes: LatLng[][], at: Date): Promise<RouteSc
       gapMeters: Math.round(gapCount * steps[k]),
       weakest: { ...pts[w], score: scores[w] },
       along: along[k],
+      segments: segs,
+      timeline: timelines[k],
     };
   });
 }

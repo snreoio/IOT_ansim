@@ -34,7 +34,7 @@ export async function GET(request: Request) {
   }
 
   try {
-    const candidates = await walkingCandidates(from, to);
+    const { routes: candidates, cached } = await walkingCandidates(from, to);
     if (candidates.length === 0) {
       return Response.json({ error: '도보 경로를 찾지 못했어요' }, { status: 404 });
     }
@@ -51,7 +51,7 @@ export async function GET(request: Request) {
       }))
       // 점수 높은 순, 같으면 짧은 순
       .sort((a, b) => b.score - a.score || a.distance - b.distance);
-    return Response.json({ evaluatedAt: at.toISOString(), routes });
+    return Response.json({ evaluatedAt: at.toISOString(), cached, routes });
   } catch (error) {
     console.error('route error:', error);
     return Response.json({ error: '경로를 계산하지 못했어요. 잠시 뒤 다시 시도해 주세요.' }, { status: 502 });

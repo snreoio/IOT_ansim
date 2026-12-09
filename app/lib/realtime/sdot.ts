@@ -90,6 +90,67 @@ export type NearestSensor = {
 
 const HISTORY_DAYS = 7;
 
+export type HourlySensor = {
+  serial: string;
+  distanceM: number;
+  usualValue: number | null; // 최근 7일 전체 평균
+  byHour: (number | null)[]; // 0~23시 각 시간대의 최근 7일 평균
+};
+
+/**
+ * 시간 슬라이더용: 좌표마다 가장 가까운 센서(최근 7일 기록이 있는 것)와 그 센서의 0~23시 시간대별 평균.
+ * 센서 찾기 1번 + 시간대 평균 1번, 쿼리 두 번으로 끝난다.
+ */
+export async function nearestSensorsByHour(
+  kind: 'people' | 'env',
+  points: { lat: number; lng: number }[],
+  radiusM: number,
+): Promise<(HourlySensor | null)[]> {
+  if (points.length === 0) return [];
+  const pts = JSON.stringify(points.map((p, i) => [i, p.lat, p.lng]));
+  const valueCol = kind === 'people' ? sql`r.visitor_count` : sql`r.avg_noise`;
+  const since = sql`(now() AT TIME ZONE 'Asia/Seoul') - make_interval(days => ${HISTORY_DAYS})`;
+
+  const nearest = await sql<{ i: number; serial: string | null; dist: number | null }[]>`
+    WITH p AS (
+      SELECT (e->>0)::int AS i, ST_SetSRID(ST_MakePoint((e->>2)::float8, (e->>1)::float8), 4326)::geography AS g
+      FROM jsonb_array_elements((${pts}::text)::jsonb) AS e
+    ),
+    cand AS (
+      SELECT s.serial, s.geom FROM sdot_sensor s
+      WHERE s.kind = ${kind}
+        AND EXISTS (SELECT 1 FROM p WHERE ST_DWithin(s.geom::geography, p.g, ${radiusM}))
+        AND EXISTS (SELECT 1 FROM sdot_reading r WHERE r.serial = s.serial AND ${valueCol} IS NOT NULL AND r.sensed_at > ${since})
+    )
+    SELECT p.i, n.serial, n.dist FROM p
+    LEFT JOIN LATERAL (
+      SELECT c.serial, ST_Distance(c.geom::geography, p.g) AS dist FROM cand c
+      WHERE ST_DWithin(c.geom::geography, p.g, ${radiusM}) ORDER BY dist LIMIT 1
+    ) n ON true
+    ORDER BY p.i`;
+
+  const serials = [...new Set(nearest.map((n) => n.serial).filter((s): s is string => !!s))];
+  const stats = new Map<string, { usual: number | null; byHour: (number | null)[] }>();
+  if (serials.length) {
+    const rows = await sql<{ serial: string; h: number | null; v: number }[]>`
+      SELECT r.serial, EXTRACT(HOUR FROM r.sensed_at)::int AS h, AVG(${valueCol})::float AS v
+      FROM sdot_reading r
+      WHERE r.serial IN ${sql(serials)} AND ${valueCol} IS NOT NULL AND r.sensed_at > ${since}
+      GROUP BY GROUPING SETS ((r.serial, EXTRACT(HOUR FROM r.sensed_at)), (r.serial))`;
+    for (const s of serials) stats.set(s, { usual: null, byHour: new Array(24).fill(null) });
+    for (const row of rows) {
+      const st = stats.get(row.serial)!;
+      if (row.h === null) st.usual = Number(row.v);
+      else st.byHour[row.h] = Number(row.v);
+    }
+  }
+  return nearest.map((n) =>
+    n.serial === null
+      ? null
+      : { serial: n.serial, distanceM: Number(n.dist), usualValue: stats.get(n.serial)?.usual ?? null, byHour: stats.get(n.serial)?.byHour ?? [] },
+  );
+}
+
 /**
  * 여러 좌표 각각의 "값이 있는 가장 가까운 센서"를 쿼리 한 번에 찾는다. kind = 'people' 이면 방문자 수, 'env' 면 소음(dB).
  * - atHour 가 없으면: 최신 측정값 (maxAgeMin 보다 오래된 값은 쓰지 않음)

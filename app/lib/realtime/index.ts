@@ -6,7 +6,7 @@
 // 각 항목은 데이터가 없으면(센서가 멀거나, 값이 오래됐거나, API 실패) 감점 0 으로 두고 이유를 남긴다.
 //
 // 지점 점수는 그 지점 하나로, 경로 점수는 경로 위 여러 지점(realtimeAlong)으로 계산한다.
-import { nearestReadings, type NearestSensor } from '@/app/lib/realtime/sdot';
+import { nearestReadings, nearestSensorsByHour, type HourlySensor, type NearestSensor } from '@/app/lib/realtime/sdot';
 import { nightState, type NightState } from '@/app/lib/realtime/night';
 import { currentWeather, type Weather } from '@/app/lib/realtime/weather';
 
@@ -46,15 +46,17 @@ function simulatedHour(now: Date) {
 
 const when = (s: NearestSensor) => (s.mode === 'hourly' ? `최근 7일 ${s.hour}시대 평균` : `${s.ageMinutes}분 전`);
 
+type Reading = { value: number; usualValue: number | null };
+
 // 인적: 그 센서의 하루 평균(최근 7일) 대비 얼마나 한산한지. 기록이 없으면 절대 기준(10분 40명)으로 판단
-function peoplePenalty(s: NearestSensor, nightWeight: number) {
+function peoplePenalty(s: Reading, nightWeight: number) {
   const emptiness = s.usualValue
     ? clamp01(1 - s.value / s.usualValue)
     : clamp01((PEOPLE_BUSY - s.value) / PEOPLE_BUSY);
   return PEOPLE_MAX * emptiness * nightWeight;
 }
 
-function quietPenalty(s: NearestSensor, nightWeight: number) {
+function quietPenalty(s: Reading, nightWeight: number) {
   return QUIET_MAX * clamp01((NOISE_LIVELY_DB - s.value) / (NOISE_LIVELY_DB - NOISE_QUIET_DB)) * nightWeight;
 }
 
@@ -118,6 +120,47 @@ export async function realtimePenalties(lat: number, lng: number, now = new Date
       };
 
   return total({ night: nightFactor(night), people: peopleFactor, quiet: quietFactor, weather: weatherFactor(weather) });
+}
+
+export type HourPenalty = {
+  h: number; // 0~23 (그 시각 30분 기준)
+  night: number;
+  people: number;
+  quiet: number;
+  weather: number;
+  total: number;
+};
+
+/**
+ * 시간 슬라이더용: 경로 위 지점들의 0~23시 실시간 감점을 한 번에 계산한다.
+ * - 야간: 그 시각(오늘 날짜, 한국 시간 HH:30)의 일몰·심야 여부
+ * - 인적·조용함: 지점마다 가장 가까운 센서의 "그 시간대 최근 7일 평균" (센서가 없는 지점은 0)
+ * - 날씨: 지금 날씨를 모든 시간에 똑같이 적용 (예보가 아니라 실황이라서)
+ */
+export async function realtimeTimeline(points: { lat: number; lng: number }[], today = new Date()): Promise<HourPenalty[]> {
+  const mid = points[Math.floor(points.length / 2)];
+  const [people, noise, weather] = await Promise.all([
+    nearestSensorsByHour('people', points, PEOPLE_RADIUS_M).catch(() => points.map(() => null)),
+    nearestSensorsByHour('env', points, NOISE_RADIUS_M).catch(() => points.map(() => null)),
+    currentWeather(mid.lat, mid.lng),
+  ]);
+  const weatherPenalty = weatherFactor(weather).penalty;
+  const ymd = new Date(today.getTime() + 9 * 3600_000).toISOString().slice(0, 10);
+  const avgOver = (list: (HourlySensor | null)[], h: number, f: (r: Reading) => number) =>
+    list.reduce((a, s) => {
+      const v = s?.byHour[h];
+      return a + (s && v !== null && v !== undefined ? f({ value: v, usualValue: s.usualValue }) : 0);
+    }, 0) / list.length;
+
+  return Array.from({ length: 24 }, (_, h) => {
+    const at = new Date(`${ymd}T${String(h).padStart(2, '0')}:30:00+09:00`);
+    const w = nightState(at, mid.lat, mid.lng).weight;
+    const night = NIGHT_MAX * w;
+    const p = avgOver(people, h, (r) => peoplePenalty(r, w));
+    const q = avgOver(noise, h, (r) => quietPenalty(r, w));
+    const r1 = (v: number) => Math.round(v * 10) / 10;
+    return { h, night: r1(night), people: r1(p), quiet: r1(q), weather: weatherPenalty, total: r1(night + p + q + weatherPenalty) };
+  });
 }
 
 /**

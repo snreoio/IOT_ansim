@@ -2,7 +2,9 @@
 //   1) OpenStreetMap 도보 길찾기(OSRM foot)에 대안 경로까지 요청
 //   2) 출발·도착을 잇는 직선 옆으로 비켜난 경유점을 몇 개 찍고 그 점을 거쳐 가는 경로도 요청
 //   3) 최단 경로보다 너무 긴 것(20% 또는 200m 초과), 왔던 길을 되돌아가는 것, 거의 같은 길은 뺀다
+//   4) 결과는 DB(route_cache)에 저장해 두고 같은 출발·도착이면 다시 쓴다 (경로 서버가 막혀도 동작)
 import dns from 'node:dns';
+import { sql } from '@/app/lib/db';
 import { distanceM, offsetPoint, samplePolyline, type LatLng } from '@/app/lib/route/geo';
 
 // 경로 서버가 IPv6 주소도 알려주는데, IPv6 가 안 되는 망에서는 연결이 멈춰 있다가 시간 초과가 난다 → IPv4 먼저
@@ -63,7 +65,47 @@ function overlap(a: LatLng[], b: LatLng[]) {
   return near / a.length;
 }
 
-export async function walkingCandidates(from: LatLng, to: LatLng): Promise<WalkRoute[]> {
+// ── 저장해 둔 후보 다시 쓰기 (db/route-cache.sql) ─────────────────────────
+// 출발·도착을 소수 넷째 자리(약 11m)로 반올림한 값이 같으면 같은 요청으로 본다.
+const CACHE_DAYS = 30;
+const cacheKey = (from: LatLng, to: LatLng) =>
+  `${from.lat.toFixed(4)},${from.lng.toFixed(4)}|${to.lat.toFixed(4)},${to.lng.toFixed(4)}`;
+type StoredRoute = { coords: [number, number][]; distance: number; duration: number };
+
+async function readCache(key: string): Promise<WalkRoute[] | null> {
+  try {
+    const [row] = await sql<{ routes: StoredRoute[] }[]>`
+      SELECT routes FROM route_cache
+      WHERE cache_key = ${key} AND created_at > now() - make_interval(days => ${CACHE_DAYS})`;
+    if (!row) return null;
+    return row.routes.map((r) => ({ coords: r.coords.map(([lat, lng]) => ({ lat, lng })), distance: r.distance, duration: r.duration }));
+  } catch {
+    return null; // 저장소가 안 되면 그냥 새로 받음
+  }
+}
+
+async function writeCache(key: string, routes: WalkRoute[]) {
+  const stored: StoredRoute[] = routes.map((r) => ({
+    coords: r.coords.map((p) => [Math.round(p.lat * 1e6) / 1e6, Math.round(p.lng * 1e6) / 1e6]),
+    distance: r.distance,
+    duration: r.duration,
+  }));
+  await sql`
+    INSERT INTO route_cache (cache_key, routes) VALUES (${key}, (${JSON.stringify(stored)}::text)::jsonb)
+    ON CONFLICT (cache_key) DO UPDATE SET routes = EXCLUDED.routes, created_at = now()`.catch(() => {});
+}
+
+/** 저장해 둔 후보가 있으면 그것을, 없으면 경로 서버에서 새로 받아 저장한다. cached 는 화면 표시용 */
+export async function walkingCandidates(from: LatLng, to: LatLng): Promise<{ routes: WalkRoute[]; cached: boolean }> {
+  const key = cacheKey(from, to);
+  const hit = await readCache(key);
+  if (hit && hit.length) return { routes: hit, cached: true };
+  const routes = await fetchCandidates(from, to);
+  if (routes.length) await writeCache(key, routes);
+  return { routes, cached: false };
+}
+
+async function fetchCandidates(from: LatLng, to: LatLng): Promise<WalkRoute[]> {
   const straight = distanceM(from, to);
   // 직선 옆으로 비켜난 경유점: 가운데에서 좌우 20%, 1/3·2/3 지점에서 좌우 25%
   const vias = [
