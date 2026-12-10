@@ -14,7 +14,8 @@
     "collect": "node --env-file=.env scripts/collect.mjs",
     "db:crime": "node --env-file=.env --env-file=.env.local scripts/load-district-crime.mjs",
     "db:crime-grid": "node --env-file=.env --env-file=.env.local scripts/load-crime-grid.mjs",
-    "db:lights": "node --env-file=.env --env-file=.env.local scripts/load-security-light-api.mjs"
+    "db:lights": "node --env-file=.env --env-file=.env.local scripts/load-security-light-api.mjs",
+    "db:climate": "node --env-file=.env --env-file=.env.local scripts/load-climate.mjs"
   },
   "dependencies": {
     "next": "16.5.0",
@@ -28,10 +29,13 @@
     "@types/node": "^20",
     "@types/react": "^19",
     "@types/react-dom": "^19",
+    "adm-zip": "^0.5.16",
     "eslint": "^10",
     "eslint-config-next": "16.5.0",
     "exceljs": "^4.4.0",
     "pngjs": "^7.0.0",
+    "proj4": "^2.15.0",
+    "shapefile": "^0.6.6",
     "tailwindcss": "4.3.3",
     "typescript": "^5"
   }

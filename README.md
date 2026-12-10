@@ -12,7 +12,17 @@
   - 경로 점수 = 경로를 40m 간격으로 나눈 지점들의 고정 안전점수 평균 − 감시 공백 감점(보안등 40m·CCTV 50m 안에 둘 다 없는 구간 비율 × 10) − 실시간 감점
   - 실시간 감점: 야간·날씨는 경로 전체에 한 번, 인적·조용함·어두움은 경로를 따라 200m 마다 가장 가까운 S-DoT 센서로 구해 평균 (센서가 닿지 않는 구간은 0). 그래서 조용하고 어두운 골목을 더 많이 지나는 경로가 더 깎인다
   - 경로 50m 안 CCTV·보안등·비상벨 수, 감시 공백 길이, 가장 취약한 지점(지도에 표시)을 함께 보여줌
-- 지도(카카오맵) 위에 CCTV·보안등·비상벨·파출소 표시 (확대 시)
+- **경로 모드 4가지 (팀 FE·BE 설계를 옮김)**: 최단 / 안전(안전점수) / 폭염 / 호우. 같은 경로 후보를 모드에 따라 다른 기준으로 줄 세움
+  - 폭염 = 거리 × (1 + 1.5 × (1 − 그늘 비율)) × (1 − 0.15 × 쉼터 50m 안 비율). 그늘은 경로 지점 12m 안 가로수(서울시 가로수 위치)로 근사. 경로 150m 안 무더위쉼터를 지도에 표시
+  - 호우 = 거리 × (1 + 7 × 침수 이력 비율). 침수 이력 = 경로 지점 10m 안에 침수흔적(2010~2025)이 있는 곳 (팀 BE 와 같은 10m 기준)
+  - 모드마다 구간 색이 바뀜: 안전 = 점수 색, 폭염 = 그늘/땡볕, 호우 = 침수 이력/그 외. 한계: 건물 그림자·지하차도 정보는 없음
+- **경보 배너와 시연 모드**: `/api/climate/alert` 가 지금 서울이 폭염·호우인지 알려주면 배너를 띄우고 그 경로 모드로 바꿈
+  - 기상청 API허브 기상특보(활용신청 승인된 키)가 있으면 실제 특보, 없으면 초단기실황으로 판단 (기온 33℃ 이상 = 폭염, 1시간 강수 20mm 이상 = 호우)
+  - 시연 모드: 평상시·폭염·호우를 골라 경보를 흉내 내고, "시연 구간(강남역)"으로 침수 흔적이 많은 구간을 바로 열 수 있음
+- **지도 레이어 서랍**: 위험(범죄주의구간·침수흔적) / 안전 시설(CCTV·보안등·비상벨·파출소) / 기후(무더위쉼터)를 하나씩 켜고 끄기, 모두 끄기, 고른 설정은 브라우저에 저장
+  - 조금 축소하면(레벨 5~8) 켜 둔 시설을 격자로 묶어 숫자 묶음으로 보여주고, 누르면 확대. 확대하면(레벨 4 이하) 하나하나 점으로
+- **출발지 검색**, **내 위치 파란 점**(위치 권한이 있으면 움직임을 따라감), 출발↔도착 바꾸기
+- **화면 디자인**: 팀 FE(Wayvi 디자인 시스템) — Pretendard, 무채색 + 라임 강조, 다크 모드(자동·밝게·어둡게, 자동은 기기 설정 또는 밤 19~6시)
 - **지점 점수**: 지도를 클릭한 지점의 안전점수
   - **고정 점수**: 반경 안 CCTV·보안등·비상벨·파출소의 개수와 가장 가까운 거리 − 자치구 범죄 감점(0~5) − 범죄주의구간 감점(등급×0.8)
     - 범죄주의구간: 생활안전지도(경찰청 5대 범죄 밀도, 도로 위 1~10등급). 50m 안 가장 높은 등급 × 0.8 (9등급이면 −7.2). 지도에서 "범죄주의구간 보기"로 겹쳐 볼 수 있음
@@ -33,7 +43,9 @@
 브라우저 (Next.js + 카카오맵, 카카오 장소 검색)
    │  /api/route          도보 경로 후보 + 경로별 안전점수
    │  /api/safety/score   지점 안전점수 (고정 + 실시간)
-   │  /api/safety/layers  지도 범위 안 인프라 좌표
+   │  /api/safety/layers  지도 범위 안 인프라 좌표 (grid 를 주면 숫자 묶음)
+   │  /api/climate/layers 무더위쉼터·침수흔적
+   │  /api/climate/alert  지금 폭염·호우 상황 (기상특보 또는 실황)
    ▼
 Next.js 서버 (Vercel) ──── OpenStreetMap 도보 길찾기 (OSRM, routing.openstreetmap.de)
    │                  ├── 서울 열린데이터광장 S-DoT API (유동인구 10분, 환경 1시간)
@@ -57,6 +69,9 @@ GitHub Actions (30분마다 /api/collect 호출 → S-DoT 측정값 적재)
 | S-DoT 센서 위치 | 서울 열린데이터광장 설치 위치정보 엑셀 | 유동인구 134곳, 환경 1,170곳 |
 | S-DoT 측정값 | 서울 열린데이터광장 sDoTPeople, sDoTEnv (API) | 실시간 |
 | 날씨 | 기상청 단기예보 조회서비스 초단기실황 (API) | 실시간 |
+| 무더위쉼터 | 서울 열린데이터광장 OA-21065 (CSV) | 4,474곳 |
+| 가로수 위치 | 서울 열린데이터광장 OA-22904 (CSV) | 287,635그루, 폭염 경로의 그늘 근사 |
+| 침수흔적도 | 서울 열린데이터광장 OA-15636 (연도별 SHP, EPSG:5179) | 2010~2025년(2015·2021 없음) 43,008개 면 |
 
 고정 안전점수의 만점 기준은 서울 시가지 무작위 약 3,000곳의 실제 시설 분포로 정했다 (`scripts/calibrate-score.mjs`). 낮 기준 하위 10% 59점 · 중앙값 68점 · 상위 10% 88점.
 
@@ -87,4 +102,17 @@ npm run db:crime-grid     # 범죄주의구간 격자 (생활안전지도 WMS, .
 node --env-file=.env.local scripts/run-sql.mjs db/route-cache.sql   # 경로 후보 저장 표
 npm run db:sdot-sensors   # S-DoT 센서 위치
 npm run collect           # S-DoT 최신 측정값 한 번 수집
+npm run db:climate        # 무더위쉼터·가로수·침수흔적 (data-raw/ 에 받아 둔 파일, 아래)
+```
+
+폭염·호우 원천 파일 받기 (`data-raw/`, git 에는 안 올림 — 팀 BE `db/climate/fetch-data.sh` 와 같은 주소):
+
+```bash
+curl -X POST https://datafile.seoul.go.kr/bigfile/iot/sheet/csv/download.do \
+  -d "srvType=S&infId=OA-21065&serviceKind=1&pageNo=1&gridTotalCnt=10000&ssUserId=SAMPLE_VIEW" -o data-raw/shelters.csv
+curl -X POST https://datafile.seoul.go.kr/bigfile/iot/sheet/csv/download.do \
+  -d "srvType=S&infId=OA-22904&serviceKind=1&pageNo=1&gridTotalCnt=300000&ssUserId=SAMPLE_VIEW" -o data-raw/trees.csv
+# 침수흔적도 연도별 seq: 4:2010 5:2011 6:2012 7:2013 8:2014 9:2016 10:2017 11:2018 12:2019 13:2020 30:2022 31:2023 32:2024 103:2025
+curl -X POST "https://datafile.seoul.go.kr/bigfile/iot/inf/nio_download.do?&useCache=false" \
+  -d "infId=OA-15636&seqNo=4&seq=4&infSeq=1" -o data-raw/flood/2010.zip
 ```

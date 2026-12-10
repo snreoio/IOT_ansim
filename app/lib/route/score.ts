@@ -11,6 +11,7 @@ import { calculateStaticScore } from '@/app/lib/score';
 import { realtimeAlong, realtimeTimeline, type HourPenalty, type Realtime } from '@/app/lib/realtime';
 import { polylineLength, samplePolyline, type LatLng } from '@/app/lib/route/geo';
 import { crimeGrades, HOTSPOT_PENALTY_PER_GRADE } from '@/app/lib/crime-grid';
+import { climateAlong, type RouteClimate } from '@/app/lib/route/climate';
 
 const HOTSPOT_HIGH_GRADE = 5; // 이 등급 이상을 "범죄주의구간 통과"로 센다
 
@@ -38,6 +39,8 @@ export type RouteScore = {
   segments: [number, number, number][];
   // 0~23시 실시간 감점 — 화면의 시간 슬라이더가 이 값으로 점수를 바로 다시 계산
   timeline: HourPenalty[];
+  // 폭염·호우 경로 지표 (그늘·쉼터·침수 이력) — 경로 모드에 따라 화면에서 순서를 바꿈
+  climate: RouteClimate;
 };
 
 type Row = {
@@ -110,7 +113,7 @@ export async function scoreRoutes(routes: LatLng[][], at: Date): Promise<RouteSc
   const steps = routes.map((c) => Math.max(MIN_STEP_M, polylineLength(c) / MAX_SAMPLES));
   const samples = routes.map((c, k) => samplePolyline(c, steps[k]));
   const sensorPoints = routes.map((c) => samplePolyline(c, REALTIME_STEP_M));
-  const [{ byRoute: summaries, crime }, hotspots, along, realtimes, timelines] = await Promise.all([
+  const [{ byRoute: summaries, crime }, hotspots, along, realtimes, timelines, climates] = await Promise.all([
     sampleSummaries(samples),
     Promise.all(samples.map(crimeGrades)),
     Promise.all(routes.map(alongCounts)),
@@ -118,6 +121,7 @@ export async function scoreRoutes(routes: LatLng[][], at: Date): Promise<RouteSc
     Promise.all(sensorPoints.map((pts) => realtimeAlong(pts, at))),
     // 시간 슬라이더용 0~23시 감점 (화면에서 시각을 바꿀 때 다시 요청하지 않도록 한 번에)
     Promise.all(sensorPoints.map((pts) => realtimeTimeline(pts, at))),
+    climateAlong(samples, steps, routes, routes.map(polylineLength)),
   ]);
 
   return routes.map((_, k) => {
@@ -162,6 +166,7 @@ export async function scoreRoutes(routes: LatLng[][], at: Date): Promise<RouteSc
       along: along[k],
       segments: segs,
       timeline: timelines[k],
+      climate: climates[k],
     };
   });
 }

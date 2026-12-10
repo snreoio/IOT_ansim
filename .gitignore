@@ -46,3 +46,5 @@ next-env.d.ts
 # 원본 공공데이터 파일 (용량이 커서 커밋하지 않음)
 /data/raw/
 /data/clean/
+
+/data-raw
