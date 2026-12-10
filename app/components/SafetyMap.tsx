@@ -74,13 +74,13 @@ function bestRouteIndex(rs: RouteResult[], hour: number | null) {
   return best;
 }
 
-// 경로 구간 색: 점수 구간별 5단계 (초록 = 안전, 빨강 = 위험)
+// 경로 구간 색: 점수 구간별 5단계 (청록 = 안전, 분홍빨강 = 위험) — 팀 FE(Wayvi) 경로 구간 색
 const SEG_COLORS = [
-  { min: 80, color: '#16a34a', label: '80+' },
-  { min: 70, color: '#65a30d', label: '70' },
-  { min: 60, color: '#ca8a04', label: '60' },
-  { min: 50, color: '#ea580c', label: '50' },
-  { min: -Infinity, color: '#dc2626', label: '50 미만' },
+  { min: 80, color: '#0f9f8a', label: '80+' },
+  { min: 70, color: '#84ad00', label: '70' },
+  { min: 60, color: '#d99a00', label: '60' },
+  { min: 50, color: '#ff7a2f', label: '50' },
+  { min: -Infinity, color: '#e0456b', label: '50 미만' },
 ];
 const segColor = (v: number) => SEG_COLORS.find((c) => v >= c.min)!.color;
 
@@ -99,16 +99,18 @@ const REALTIME_ROWS = [
   { key: 'weather', label: '날씨 (기상청)' },
 ] as const;
 
+// 시설 점 색 (팀 FE 레이어 색)
 const LAYER_STYLE = {
-  cctv: { label: 'CCTV', color: '#2563eb', radius: 6 },
-  securityLight: { label: '보안등', color: '#f59e0b', radius: 5 },
-  safetyBell: { label: '비상벨', color: '#dc2626', radius: 6 },
-  police: { label: '파출소', color: '#16a34a', radius: 25 },
+  cctv: { label: 'CCTV', color: '#6e56cf', radius: 6 },
+  securityLight: { label: '보안등', color: '#d99a00', radius: 5 },
+  safetyBell: { label: '비상벨', color: '#0f9f8a', radius: 6 },
+  police: { label: '파출소', color: '#3d6ff5', radius: 25 },
 } as const;
 type LayerKey = keyof typeof LAYER_STYLE;
+const LAYER_KEYS = Object.keys(LAYER_STYLE) as LayerKey[];
 
-// 경로 색: 점수 순위대로 (1등 = 초록)
-const ROUTE_COLORS = ['#16a34a', '#2563eb', '#9333ea', '#ea580c'];
+// 경로마다 고정 색 (고른 경로는 구간 점수 색으로 다시 칠함, 나머지는 이 색 점선)
+const ROUTE_COLORS = ['#272727', '#6e56cf', '#0ea5e9', '#ff7a2f'];
 
 const KAKAO_KEY = process.env.NEXT_PUBLIC_KAKAO_MAP_JS_KEY;
 const SEOUL_CITY_HALL: Place ={ lat: 37.5663, lng: 126.9779, label: '서울시청' };
@@ -131,16 +133,16 @@ function loadKakaoSdk(appKey: string): Promise<void> {
 
 // 색 기준은 서울 시가지 낮 점수 분포(중앙값 68, 상위 10% 89)에 맞춤
 function scoreColor(score: number) {
-  if (score >= 80) return 'text-green-600';
-  if (score >= 60) return 'text-yellow-600';
-  return 'text-red-600';
+  if (score >= 80) return 'text-safe-text';
+  if (score >= 60) return 'text-caution-text';
+  return 'text-danger-text';
 }
 
 const km = (m: number) => (m >= 1000 ? `${(m / 1000).toFixed(2)}km` : `${m}m`);
 
-// 지도 위 출발·도착 표시 (CustomOverlay 에 넣을 HTML)
-function pinHtml(text: string, color: string) {
-  return `<div style="transform:translateY(-50%);background:${color};color:#fff;font-size:12px;font-weight:700;padding:3px 8px;border-radius:9999px;border:2px solid #fff;box-shadow:0 1px 4px rgba(0,0,0,.35);white-space:nowrap">${text}</div>`;
+// 지도 위 출발·도착 표시 (CustomOverlay 에 넣을 HTML) — 팀 FE처럼 동그란 글자 표식
+function pinHtml(text: string, bg: string, fg: string) {
+  return `<div style="width:30px;height:30px;border-radius:999px;background:${bg};color:${fg};border:2.5px solid #fff;box-shadow:0 4px 12px rgba(26,26,26,.28);display:flex;align-items:center;justify-content:center;font:700 13px/1 'Pretendard Variable',Pretendard,sans-serif">${text}</div>`;
 }
 
 export default function SafetyMap() {
@@ -164,6 +166,19 @@ export default function SafetyMap() {
   // "이것만 보기": 시설 점·경로·패널을 숨기고 범죄주의구간만 크게 본다
   const [crimeOnly, setCrimeOnly] = useState(false);
   const crimeOnlyRef = useRef(false);
+  // 레이어 서랍(팀 FE 방식): 시설 종류별 점 켜기·끄기
+  const [layerOpen, setLayerOpen] = useState(false);
+  const [layerOn, setLayerOn] = useState<Record<LayerKey, boolean>>({ cctv: true, securityLight: true, safetyBell: true, police: true });
+  const layerOnRef = useRef(layerOn);
+  function toggleLayer(k: LayerKey) {
+    const next = { ...layerOnRef.current, [k]: !layerOnRef.current[k] };
+    layerOnRef.current = next;
+    setLayerOn(next);
+    // 지도 'idle' 이벤트를 다시 일으켜 시설 점을 새로 그림
+    if (mapRef.current) window.kakao.maps.event.trigger(mapRef.current, 'idle');
+  }
+  // 패널 접기 (휴대폰에서 지도를 넓게 보려고)
+  const [collapsed, setCollapsed] = useState(false);
   const onMapIdle = useRef<() => void>(() => {});
   onMapIdle.current = () => updateCrimeImg(showCrimeZone);
   function updateCrimeImg(show: boolean) {
@@ -267,8 +282,18 @@ export default function SafetyMap() {
       setPickTarget('dest');
     } else {
       setDest(place);
+      setQuery(place.label);
+      setHits(null);
     }
   };
+  // 출발 ↔ 도착 바꾸기
+  function swapEnds() {
+    if (!origin || !dest) return;
+    setOrigin(dest);
+    setDest(origin);
+    setQuery(origin.label);
+    setOriginNote(null);
+  }
 
   // 1) 지도 만들기
   useEffect(() => {
@@ -307,7 +332,10 @@ export default function SafetyMap() {
         const qTo = parse(q.get('to'), q.get('toName') || '링크로 정한 목적지');
         if (q.get('time') === 'tonight') changeHour(23);
         else if (/^\d{1,2}$/.test(q.get('time') ?? '') && Number(q.get('time')) < 24) changeHour(Number(q.get('time')));
-        if (qTo) setDest(qTo);
+        if (qTo) {
+          setDest(qTo);
+          setQuery(qTo.label);
+        }
         if (qFrom) setOrigin(qFrom);
         else locateMe();
       })
@@ -335,7 +363,8 @@ export default function SafetyMap() {
     );
     if (!res.ok) return;
     const data: Record<LayerKey, [number, number][]> = await res.json();
-    (Object.keys(LAYER_STYLE) as LayerKey[]).forEach((key) => {
+    LAYER_KEYS.forEach((key) => {
+      if (!layerOnRef.current[key]) return;
       const style = LAYER_STYLE[key];
       data[key]?.forEach(([lat, lng]) => {
         const circle = new maps.Circle({
@@ -351,11 +380,7 @@ export default function SafetyMap() {
         layerShapes.current.push(circle);
       });
     });
-    setHint(
-      (Object.keys(LAYER_STYLE) as LayerKey[])
-        .map((k) => `${LAYER_STYLE[k].label} ${data[k]?.length ?? 0}`)
-        .join(' · '),
-    );
+    setHint(`지금 화면: ${LAYER_KEYS.map((k) => `${LAYER_STYLE[k].label} ${data[k]?.length ?? 0}`).join(' · ')}`);
   }
 
   // 3) 내 위치 → 출발지. 권한이 없거나 서울 밖이면 서울시청으로 대신함
@@ -372,6 +397,7 @@ export default function SafetyMap() {
         if (!inSeoul(here)) return fallback('현재 위치가 서울 밖이라(안전 데이터는 서울만 있음) 서울시청을 출발지로 둘게요');
         setOrigin(here);
         setOriginNote(null);
+        mapRef.current?.panTo(new window.kakao.maps.LatLng(here.lat, here.lng));
       },
       () => fallback('위치 권한이 없어 서울시청을 출발지로 둘게요'),
       { enableHighAccuracy: true, timeout: 8000, maximumAge: 60_000 },
@@ -383,14 +409,14 @@ export default function SafetyMap() {
     if (!ready) return;
     const { maps } = window.kakao;
     const map = mapRef.current;
-    const place = (ref: { current: any }, p: Place | null, text: string, color: string) => {
+    const place = (ref: { current: any }, p: Place | null, text: string, bg: string, fg: string) => {
       if (!p || mode !== 'route' || crimeOnly) return ref.current?.setMap(null);
-      if (!ref.current) ref.current = new maps.CustomOverlay({ content: pinHtml(text, color), yAnchor: 1, zIndex: 10 });
+      if (!ref.current) ref.current = new maps.CustomOverlay({ content: pinHtml(text, bg, fg), yAnchor: 0.5, zIndex: 10 });
       ref.current.setPosition(new maps.LatLng(p.lat, p.lng));
       ref.current.setMap(map);
     };
-    place(originPin, origin, '출발', '#111827');
-    place(destPin, dest, '도착', '#dc2626');
+    place(originPin, origin, '출', '#272727', '#ffffff');
+    place(destPin, dest, '도', '#c6ff00', '#1a1a1a');
     if (mode === 'route' && origin && !dest) map.panTo(new maps.LatLng(origin.lat, origin.lng));
   }, [ready, origin, dest, mode, crimeOnly]);
 
@@ -470,8 +496,8 @@ export default function SafetyMap() {
     const w = routes[selected].weakest;
     const weak = new maps.CustomOverlay({
       position: new maps.LatLng(w.lat, w.lng),
-      content: `<div style="transform:translateY(-50%);background:#fff;color:#b91c1c;font-size:11px;font-weight:700;padding:2px 6px;border-radius:6px;border:1.5px solid #b91c1c;white-space:nowrap">취약 ${w.score}점</div>`,
-      yAnchor: 1,
+      content: `<div style="display:flex;align-items:center;gap:5px;background:#272727;color:#fff;font:600 11px/1 'Pretendard Variable',Pretendard,sans-serif;letter-spacing:-0.025em;padding:6px 9px;border-radius:999px;box-shadow:0 4px 12px rgba(26,26,26,.25);white-space:nowrap"><span style="width:7px;height:7px;border-radius:999px;background:#f37490"></span>가장 취약 · ${w.score}점</div>`,
+      yAnchor: 1.4,
       zIndex: 5,
     });
     weak.setMap(map);
@@ -518,7 +544,7 @@ export default function SafetyMap() {
   function search(e: React.FormEvent) {
     e.preventDefault();
     const q = query.trim();
-    if (!q || !ready) return;
+    if (!q || !ready || q === dest?.label) return;
     const { maps } = window.kakao;
     const places = new maps.services.Places();
     const near = origin ?? SEOUL_CITY_HALL;
@@ -540,7 +566,7 @@ export default function SafetyMap() {
   }
 
   if (error) {
-    return <div className="p-6 text-red-600">지도 오류: {error}</div>;
+    return <div className="p-6 text-danger-text">지도 오류: {error}</div>;
   }
 
   const route = routes?.[selected];
@@ -548,6 +574,20 @@ export default function SafetyMap() {
   const ranked = routes
     ?.map((r, i) => ({ r, i, score: routeScoreAt(r, hour) }))
     .sort((a, b) => b.score - a.score || a.r.distance - b.r.distance);
+  // 한 줄 요약: 고른 경로가 최단 경로보다 얼마나 더 걷고 얼마나 안전한지
+  const shortest = routes?.find((r) => r.isShortest);
+  let headline: string | null = null;
+  if (route && shortest && routes!.length > 1) {
+    const diff = routeScoreAt(route, hour) - routeScoreAt(shortest, hour);
+    if (route === shortest) headline = ranked![0].r === route ? '최단 경로가 가장 안전해요' : '가장 빠른 길이에요';
+    else if (diff > 0) headline = `${route.extraDistance}m 더 걸으면 안전점수 +${diff}점`;
+    else headline = `최단 경로보다 ${route.extraDistance}m 더 걸어요`;
+  }
+  const layerCount = LAYER_KEYS.filter((k) => layerOn[k]).length + (showCrimeZone ? 1 : 0);
+  const chip = (on: boolean) =>
+    `rounded-full px-3 py-1.5 text-[13px] font-semibold transition ${
+      on ? 'bg-ink text-white' : 'border border-gray-200 bg-white text-gray-700 hover:bg-gray-100'
+    }`;
 
   return (
     <div className="relative h-dvh w-full">
@@ -562,295 +602,392 @@ export default function SafetyMap() {
         />
       )}
 
-      {/* 지도 오른쪽 위: 범죄주의구간 켜기·끄기·이것만 보기, 그 아래 확대·축소 버튼 */}
+      {/* 범죄주의구간만 보는 중: 왼쪽 위에 돌아가기 */}
+      {crimeOnly && (
+        <button
+          onClick={() => setCrimeOnlyMode(false)}
+          className="absolute left-3 top-3 z-20 rounded-full bg-ink px-4 py-2.5 text-sm font-semibold text-white shadow-float"
+        >
+          ← 경로·패널 다시 보기
+        </button>
+      )}
+
+      {/* 지도 오른쪽 위: 레이어 서랍, 그 아래 확대·축소·내 위치 */}
       <div className="absolute right-3 top-3 z-20 flex flex-col items-end gap-2">
-      <div className="w-56 rounded-xl bg-white/95 p-3 text-xs text-gray-800 shadow-lg">
-        <div className="flex items-center gap-2">
-          <span className="font-semibold">범죄주의구간</span>
-          <button
-            role="switch"
-            aria-checked={showCrimeZone}
-            aria-label="범죄주의구간 지도에 표시"
-            onClick={() => toggleCrimeZone(!showCrimeZone)}
-            className={`ml-auto relative h-5 w-9 rounded-full transition ${showCrimeZone ? 'bg-red-600' : 'bg-gray-300'}`}
-          >
-            <span className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow transition ${showCrimeZone ? 'left-[18px]' : 'left-0.5'}`} />
+        <button
+          onClick={() => setLayerOpen(!layerOpen)}
+          aria-expanded={layerOpen}
+          aria-label={`지도 레이어 선택, ${layerCount}개 켜짐`}
+          className="flex items-center gap-2 rounded-full bg-white/95 py-2 pl-3.5 pr-2 text-sm font-semibold text-gray-900 shadow-float backdrop-blur"
+        >
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinejoin="round" aria-hidden>
+            <path d="M12 3 2 8.5 12 14l10-5.5L12 3Z" />
+            <path d="m2 13.5 10 5.5 10-5.5" />
+          </svg>
+          레이어
+          <span className="flex h-6 min-w-6 items-center justify-center rounded-full bg-lime-500 px-1.5 text-xs font-bold text-gray-900">
+            {layerCount}
+          </span>
+        </button>
+
+        {layerOpen && (
+          <div className="w-64 rounded-3xl bg-white/[0.97] p-4 text-sm text-gray-900 shadow-float backdrop-blur">
+            <div className="flex items-center justify-between">
+              <h2 className="text-[15px] font-bold">지도 레이어</h2>
+              <button onClick={() => setLayerOpen(false)} className="rounded-full px-2 py-0.5 text-xs text-gray-500 hover:bg-gray-100">
+                닫기
+              </button>
+            </div>
+            <p className="mt-0.5 text-xs text-gray-500">시설 점은 지도를 확대하면 보여요</p>
+            <ul className="mt-2 divide-y divide-gray-200">
+              {LAYER_KEYS.map((k) => (
+                <li key={k} className="flex items-center gap-2.5 py-2">
+                  <span className="h-3 w-3 rounded-full" style={{ background: LAYER_STYLE[k].color }} />
+                  <span className="flex-1">{LAYER_STYLE[k].label}</span>
+                  <Switch on={layerOn[k]} onChange={() => toggleLayer(k)} label={`${LAYER_STYLE[k].label} 표시`} />
+                </li>
+              ))}
+              <li className="py-2">
+                <div className="flex items-center gap-2.5">
+                  <span className="h-3 w-3 rounded-full" style={{ background: 'linear-gradient(135deg,#fd9b43,#bd0026)' }} />
+                  <span className="flex-1">범죄주의구간</span>
+                  <Switch on={showCrimeZone} onChange={() => toggleCrimeZone(!showCrimeZone)} label="범죄주의구간 지도에 표시" />
+                </div>
+                {showCrimeZone && (
+                  <div className="mt-2 rounded-2xl bg-gray-100 p-3 text-xs">
+                    <div className="flex items-center gap-1.5 text-gray-600">
+                      <span>1등급</span>
+                      <span className="h-2 flex-1 rounded-full" style={{ background: 'linear-gradient(to right, #ffffb2, #fd9b43, #bd0026)' }} />
+                      <span>10등급</span>
+                    </div>
+                    <button onClick={() => setCrimeOnlyMode(!crimeOnly)} className={`mt-2 w-full ${chip(crimeOnly)}`}>
+                      {crimeOnly ? '← 돌아가기' : '이것만 보기'}
+                    </button>
+                    {crimeTooFar && <p className="mt-1.5 font-semibold text-caution-text">지도를 조금 확대하면 보여요</p>}
+                    <p className="mt-1.5 leading-snug text-gray-500">
+                      경찰청 5대 범죄 밀도(생활안전지도). 등급이 높다고 지금 위험하다는 뜻은 아니에요
+                    </p>
+                  </div>
+                )}
+              </li>
+            </ul>
+            <p className="mt-1 text-[11px] text-gray-400">{hint}</p>
+          </div>
+        )}
+
+        {/* 휴대폰에서는 레이어 서랍을 여는 동안 아래 패널과 겹치지 않게 숨김 */}
+        <div className={`flex flex-col items-end gap-2 ${layerOpen ? 'max-sm:hidden' : ''}`}>
+        <div className="flex flex-col overflow-hidden rounded-full bg-white/95 shadow-float backdrop-blur">
+          <button onClick={() => zoomBy(-1)} aria-label="지도 확대" className="h-11 w-11 text-xl font-medium text-gray-800 hover:bg-gray-100 active:bg-gray-200">
+            +
+          </button>
+          <span className="mx-2.5 h-px bg-gray-200" />
+          <button onClick={() => zoomBy(1)} aria-label="지도 축소" className="h-11 w-11 text-xl font-medium text-gray-800 hover:bg-gray-100 active:bg-gray-200">
+            −
           </button>
         </div>
-        {showCrimeZone && (
-          <>
-            <div className="mt-2 flex items-center gap-1 text-[11px] text-gray-500">
-              <span>1등급</span>
-              <span className="h-2 flex-1 rounded" style={{ background: 'linear-gradient(to right, #ffffb2, #fd9b43, #bd0026)' }} />
-              <span>10등급</span>
-            </div>
-            <button
-              onClick={() => setCrimeOnlyMode(!crimeOnly)}
-              className={`mt-2 w-full rounded-md border px-2 py-1 ${crimeOnly ? 'border-gray-900 bg-gray-900 text-white' : 'hover:bg-gray-50'}`}
-            >
-              {crimeOnly ? '← 돌아가기 (경로·패널 다시 보기)' : '이것만 보기'}
-            </button>
-            {crimeTooFar && <p className="mt-1 text-[11px] text-blue-700">지도를 조금 확대하면 보여요</p>}
-            <p className="mt-1 text-[11px] leading-snug text-gray-400">
-              경찰청 5대 범죄 밀도(생활안전지도). 등급이 높다고 지금 위험하다는 뜻은 아니에요
+        <button
+          onClick={locateMe}
+          aria-label="현재 위치로 이동"
+          className="flex h-11 w-11 items-center justify-center rounded-full bg-white/95 text-gray-900 shadow-float backdrop-blur hover:bg-gray-100"
+        >
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden>
+            <circle cx="12" cy="12" r="7" />
+            <circle cx="12" cy="12" r="2.5" fill="currentColor" />
+            <path d="M12 2v3M12 19v3M2 12h3M19 12h3" />
+          </svg>
+        </button>
+        </div>
+      </div>
+
+      <aside
+        className={`absolute inset-x-3 bottom-3 z-10 overflow-y-auto rounded-3xl bg-white/[0.97] text-sm text-gray-900 shadow-float backdrop-blur sm:inset-x-auto sm:bottom-auto sm:left-3 sm:top-3 sm:w-[340px] ${
+          collapsed ? '' : 'max-h-[52dvh] sm:max-h-[calc(100dvh-1.5rem)]'
+        } ${crimeOnly ? 'hidden' : ''}`}
+      >
+        {/* 머리: 앱 이름 + 화면 제목 + 접기 */}
+        <div className="flex items-center gap-2 px-5 pb-3 pt-4">
+          <div className="min-w-0 flex-1">
+            <p className="flex items-center gap-1.5 text-xs font-semibold text-gray-500">
+              <span className="h-2 w-2 rounded-full bg-lime-500 ring-2 ring-lime-50" />
+              안심길
             </p>
-          </>
-        )}
-      </div>
-      <div className="flex flex-col overflow-hidden rounded-xl bg-white/95 shadow-lg">
-        <button
-          onClick={() => zoomBy(-1)}
-          aria-label="지도 확대"
-          className="h-10 w-10 border-b text-xl font-semibold text-gray-800 hover:bg-gray-100 active:bg-gray-200"
-        >
-          +
-        </button>
-        <button
-          onClick={() => zoomBy(1)}
-          aria-label="지도 축소"
-          className="h-10 w-10 text-xl font-semibold text-gray-800 hover:bg-gray-100 active:bg-gray-200"
-        >
-          −
-        </button>
-      </div>
-      </div>
-
-      <aside className={`absolute inset-x-3 bottom-3 z-10 max-h-[55dvh] overflow-y-auto rounded-xl bg-white/95 p-4 text-sm text-gray-900 shadow-lg sm:inset-x-auto sm:bottom-auto sm:left-3 sm:top-3 sm:max-h-[calc(100dvh-1.5rem)] sm:w-80 ${crimeOnly ? 'hidden' : ''}`}>
-        <div className="flex items-baseline justify-between">
-          <h1 className="text-lg font-bold">안심길</h1>
-          <div className="flex gap-1 rounded-lg bg-gray-100 p-1 text-xs">
-            {(['route', 'point'] as const).map((m) => (
-              <button
-                key={m}
-                onClick={() => setMode(m)}
-                className={`rounded-md px-2 py-1 ${mode === m ? 'bg-white font-semibold shadow' : 'text-gray-500'}`}
-              >
-                {m === 'route' ? '길 찾기' : '지점 점수'}
-              </button>
-            ))}
+            <h1 className="truncate text-lg font-bold leading-snug">
+              {mode === 'route' ? '어디로 귀가하세요?' : '이 지점, 얼마나 안전할까요?'}
+            </h1>
           </div>
+          <button
+            onClick={() => setCollapsed(!collapsed)}
+            aria-expanded={!collapsed}
+            className="flex items-center gap-1 rounded-full border border-gray-200 px-3 py-1.5 text-xs font-semibold text-gray-700 hover:bg-gray-100"
+          >
+            {collapsed ? '펼치기' : '접기'}
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" className={collapsed ? 'rotate-180' : ''} aria-hidden>
+              <path d="m6 15 6-6 6 6" />
+            </svg>
+          </button>
         </div>
 
-        {/* 시각: 지금 / 밤 11:30 빠른 버튼 + 0~23시 슬라이더 + 재생 */}
-        <div className="mt-3 rounded-lg bg-gray-100 p-2 text-xs">
-          <div className="flex items-center gap-1">
-            <button
-              onClick={() => { setPlaying(false); changeHour(null); }}
-              className={`rounded-md px-2 py-1 ${hour === null ? 'bg-white font-semibold shadow' : 'text-gray-500'}`}
-            >
-              지금
-            </button>
-            <button
-              onClick={() => { setPlaying(false); changeHour(23); }}
-              className={`rounded-md px-2 py-1 ${hour === 23 ? 'bg-white font-semibold shadow' : 'text-gray-500'}`}
-            >
-              밤 11:30
-            </button>
-            <button
-              onClick={() => {
-                if (playing) return setPlaying(false);
-                if (hour === null || hour >= 23) changeHour(0);
-                setPlaying(true);
-              }}
-              aria-label={playing ? '하루 재생 멈춤' : '하루 재생'}
-              className="rounded-md px-2 py-1 text-gray-700 hover:bg-white"
-            >
-              {playing ? '⏸ 멈춤' : '▶ 하루 재생'}
-            </button>
-            <span className="ml-auto font-semibold text-gray-900">{hour === null ? '지금 (실시간)' : `오늘 ${hourLabel(hour)}`}</span>
-          </div>
-          <input
-            type="range"
-            min={0}
-            max={23}
-            step={1}
-            value={hour ?? nowHour ?? 0}
-            onChange={(e) => { setPlaying(false); changeHour(Number(e.target.value)); }}
-            aria-label="시각 선택"
-            className="mt-2 w-full accent-gray-900"
-          />
-          <div className="flex justify-between text-[10px] text-gray-400">
-            <span>0시</span><span>6시</span><span>12시</span><span>18시</span><span>23시</span>
-          </div>
-          {hour !== null && <p className="mt-1 text-[11px] text-gray-500">센서 값은 최근 7일 같은 시간대 평균</p>}
-        </div>
+        {!collapsed && (
+          <div className="px-5 pb-5">
+            {/* 기능 고르기 */}
+            <div className="flex gap-1.5">
+              {(['route', 'point'] as const).map((m) => (
+                <button key={m} onClick={() => setMode(m)} className={chip(mode === m)}>
+                  {m === 'route' ? '길 찾기' : '지점 점수'}
+                </button>
+              ))}
+            </div>
 
-        {mode === 'route' ? (
-          <>
-            {/* 출발 */}
-            <div className="mt-3 space-y-2">
-              <div className="flex items-center gap-2">
-                <span className="w-8 shrink-0 text-xs font-semibold text-gray-500">출발</span>
-                <span className="flex-1 truncate">{origin?.label ?? '—'}</span>
-                <button onClick={locateMe} className="rounded border px-1.5 py-0.5 text-xs hover:bg-gray-50">
-                  내 위치
+            {/* 시각: 지금 / 밤 11:30 빠른 버튼 + 0~23시 슬라이더 + 재생 */}
+            <div className="mt-3 rounded-2xl bg-gray-100 p-3">
+              <div className="flex items-center gap-1.5">
+                <button onClick={() => { setPlaying(false); changeHour(null); }} className={chip(hour === null)}>
+                  지금
+                </button>
+                <button onClick={() => { setPlaying(false); changeHour(23); }} className={chip(hour === 23)}>
+                  밤 11:30
                 </button>
                 <button
-                  onClick={() => setPickTarget(pickTarget === 'origin' ? 'dest' : 'origin')}
-                  className={`rounded border px-1.5 py-0.5 text-xs ${pickTarget === 'origin' ? 'border-gray-900 bg-gray-900 text-white' : 'hover:bg-gray-50'}`}
+                  onClick={() => {
+                    if (playing) return setPlaying(false);
+                    if (hour === null || hour >= 23) changeHour(0);
+                    setPlaying(true);
+                  }}
+                  aria-label={playing ? '하루 재생 멈춤' : '하루 재생'}
+                  className={chip(playing)}
                 >
-                  지도에서
+                  {playing ? '❚❚ 멈춤' : '▶ 재생'}
                 </button>
+                <span className="ml-auto text-xs font-bold text-gray-900">{hour === null ? '실시간' : `오늘 ${hourLabel(hour)}`}</span>
               </div>
-              {originNote && <p className="text-xs text-gray-400">{originNote}</p>}
-              {pickTarget === 'origin' && <p className="text-xs text-blue-600">지도를 눌러 출발지를 고르세요</p>}
-
-              {/* 도착 */}
-              <div className="flex items-center gap-2">
-                <span className="w-8 shrink-0 text-xs font-semibold text-gray-500">도착</span>
-                <span className="flex-1 truncate">{dest?.label ?? '지도를 누르거나 검색하세요'}</span>
+              <input
+                type="range"
+                min={0}
+                max={23}
+                step={1}
+                value={hour ?? nowHour ?? 0}
+                onChange={(e) => { setPlaying(false); changeHour(Number(e.target.value)); }}
+                aria-label="시각 선택"
+                className="time-range mt-2.5 w-full"
+              />
+              <div className="flex justify-between text-[10px] text-gray-400">
+                <span>0시</span><span>6시</span><span>12시</span><span>18시</span><span>23시</span>
               </div>
-              <form onSubmit={search} className="flex gap-1">
-                <input
-                  value={query}
-                  onChange={(e) => setQuery(e.target.value)}
-                  placeholder="목적지 검색 (예: 망원역, 우리집 근처 편의점)"
-                  className="min-w-0 flex-1 rounded border px-2 py-1 text-sm"
-                />
-                <button className="rounded bg-gray-900 px-2 py-1 text-xs text-white">검색</button>
-              </form>
-              {hits && (
-                <ul className="divide-y rounded border text-xs">
-                  {hits.length === 0 && <li className="p-2 text-gray-400">검색 결과가 없어요</li>}
-                  {hits.map((h) => (
-                    <li key={`${h.lat},${h.lng},${h.label}`}>
-                      <button
-                        className="w-full p-2 text-left hover:bg-gray-50"
-                        onClick={() => {
-                          setDest(h);
-                          setHits(null);
-                          setQuery('');
-                        }}
-                      >
-                        <span className="font-medium">{h.label}</span>
-                        <span className="block text-gray-400">{h.address}</span>
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-              )}
+              {hour !== null && <p className="mt-1 text-[11px] text-gray-500">센서 값은 최근 7일 같은 시간대 평균</p>}
             </div>
 
-            {routeLoading && <p className="mt-4 text-gray-400">경로를 찾고 경로마다 안전점수를 계산하는 중…</p>}
-            {routeError && <p className="mt-4 text-red-600">{routeError}</p>}
-            {routes && (
-              <div className="mt-4 space-y-2">
-                <p className="text-xs text-gray-500">
-                  {routes.length > 1
-                    ? '최단 경로보다 20% 넘게 돌아가는 길은 빼고, 안전점수 높은 순으로 보여줘요'
-                    : '다른 길은 최단 경로보다 20% 넘게 돌아가거나 거의 같은 길이라 하나만 보여줘요'}
-                </p>
-                {ranked!.map(({ r, i, score }, rank) => (
+            {mode === 'route' ? (
+              <>
+                {/* 출발·도착 입력 (팀 FE 방식: 왼쪽 라벨, 가운데 입력칸, 오른쪽 바꾸기) */}
+                <div className="mt-4 flex items-center gap-2">
+                  <div className="min-w-0 flex-1 space-y-2">
+                    <div className="flex items-center gap-2.5">
+                      <span className="w-7 shrink-0 text-xs font-semibold text-gray-600">출발</span>
+                      <div className="flex min-w-0 flex-1 items-center gap-1 rounded-xl border border-gray-200 bg-gray-50 py-1.5 pl-3 pr-1.5">
+                        <span className="min-w-0 flex-1 truncate">{origin?.label ?? '—'}</span>
+                        <button onClick={locateMe} className="shrink-0 rounded-full px-2 py-1 text-xs font-semibold text-gray-600 hover:bg-gray-200">
+                          내 위치
+                        </button>
+                        <button
+                          onClick={() => setPickTarget(pickTarget === 'origin' ? 'dest' : 'origin')}
+                          className={`shrink-0 rounded-full px-2 py-1 text-xs font-semibold ${pickTarget === 'origin' ? 'bg-ink text-white' : 'text-gray-600 hover:bg-gray-200'}`}
+                        >
+                          지도에서
+                        </button>
+                      </div>
+                    </div>
+                    <form onSubmit={search} className="flex items-center gap-2.5">
+                      <span className="w-7 shrink-0 text-xs font-semibold text-gray-600">도착</span>
+                      <input
+                        type="search"
+                        value={query}
+                        onChange={(e) => setQuery(e.target.value)}
+                        onFocus={(e) => e.target.select()}
+                        placeholder="도착지 검색 (또는 지도 클릭)"
+                        aria-label="도착지 검색"
+                        className="min-w-0 flex-1 rounded-xl border border-gray-200 bg-gray-50 px-3 py-2.5 outline-none placeholder:text-gray-400 focus:border-gray-900 focus:bg-white"
+                      />
+                    </form>
+                  </div>
                   <button
-                    key={i}
-                    onClick={() => setSelected(i)}
-                    className={`w-full rounded-lg border p-2 text-left ${i === selected ? 'border-gray-900 bg-gray-50' : 'hover:bg-gray-50'}`}
+                    onClick={swapEnds}
+                    disabled={!origin || !dest}
+                    aria-label="출발과 도착 바꾸기"
+                    className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-gray-200 text-gray-600 hover:bg-gray-100 disabled:opacity-40"
                   >
-                    <div className="flex items-center gap-2">
-                      <span className="h-3 w-3 shrink-0 rounded-full" style={{ background: ROUTE_COLORS[i % ROUTE_COLORS.length] }} />
-                      <span className={`text-xl font-bold ${scoreColor(score)}`}>{score}</span>
-                      <span className="text-xs text-gray-400">점</span>
-                      {rank === 0 && <span className="rounded bg-green-100 px-1.5 text-xs font-semibold text-green-700">추천</span>}
-                      {r.isShortest && <span className="rounded bg-gray-200 px-1.5 text-xs text-gray-700">최단</span>}
-                      <span className="ml-auto text-right text-xs text-gray-600">
-                        {km(r.distance)} · {r.minutes}분
-                        {r.extraDistance > 0 && <span className="block text-gray-400">+{r.extraDistance}m</span>}
-                      </span>
-                    </div>
-                    <p className="mt-1 text-xs text-gray-500">
-                      경로 50m 안 CCTV {r.along.cctv} · 보안등 {r.along.securityLight} · 비상벨 {r.along.safetyBell}
-                    </p>
-                    <p className="text-xs text-gray-500">
-                      감시 공백 {r.gapMeters}m · 가장 취약한 지점 {r.weakest.score}점
-                    </p>
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden>
+                      <path d="M7 4v16M7 4 3 8M7 4l4 4M17 20V4M17 20l-4-4M17 20l4-4" />
+                    </svg>
                   </button>
-                ))}
-
-                {/* 고른 경로의 구간 색 범례 */}
-                <div className="flex items-center gap-1 text-[11px] text-gray-500">
-                  <span>구간 색</span>
-                  {SEG_COLORS.map((c) => (
-                    <span key={c.label} className="flex items-center gap-0.5">
-                      <span className="inline-block h-1.5 w-4 rounded" style={{ background: c.color }} />
-                      {c.label}
-                    </span>
-                  ))}
                 </div>
-
-                {route && (
-                  <section className="rounded-lg bg-gray-50 p-2 text-xs text-gray-700">
-                    <h2 className="font-semibold text-gray-900">점수 계산</h2>
-                    <div className="mt-1 flex justify-between">
-                      <span>경로 지점 평균 (CCTV·보안등·비상벨·파출소)</span>
-                      <span>{route.staticScore.toFixed(1)}</span>
-                    </div>
-                    <p className="text-gray-400">
-                      └ 자치구 범죄 감점 평균 −{route.crimePenalty.toFixed(1)} 포함 ({route.districts.join('·') || '구 정보 없음'})
-                    </p>
-                    <p className="text-gray-400">
-                      └ 범죄주의구간 감점 평균 −{route.hotspot.penalty.toFixed(1)} 포함 (최고 {route.hotspot.maxGrade}등급
-                      {route.hotspot.highMeters > 0 && ` · 5등급 이상 ${route.hotspot.highMeters}m`})
-                    </p>
-                    <div className="flex justify-between">
-                      <span>감시 공백 ({route.gapMeters}m)</span>
-                      <span className={route.gapPenalty > 0 ? 'text-red-600' : 'text-gray-400'}>−{route.gapPenalty.toFixed(1)}</span>
-                    </div>
-                    {hour === null ? <RealtimeList realtime={route.realtime} /> : <HourList p={route.timeline[hour]} hour={hour} />}
-                  </section>
-                )}
-              </div>
-            )}
-          </>
-        ) : (
-          <>
-            <p className="mt-3 text-gray-500">지도를 클릭하면 그 지점의 안전점수를 보여줘요</p>
-            {loading && <p className="mt-4 text-gray-400">계산 중…</p>}
-            {!loading && result?.realtime && (
-              <div className="mt-4 space-y-3">
-                <p className={`text-4xl font-bold ${scoreColor(result.score)}`}>
-                  {result.score}
-                  <span className="text-base font-normal text-gray-400"> / 100</span>
+                {originNote && <p className="mt-1.5 pl-[38px] text-xs text-gray-500">{originNote}</p>}
+                <p className="mt-1.5 pl-[38px] text-xs text-gray-500">
+                  {pickTarget === 'origin' ? '지도를 눌러 출발 지점을 정하세요' : '지도를 누르면 도착 지점이 돼요'}
                 </p>
-                <section>
-                  <h2 className="font-semibold">고정 인프라 {result.staticScore}점</h2>
-                  <ul className="mt-1 space-y-0.5 text-gray-700">
-                    <li>CCTV {result.summary.cctv.count}곳 (150m) · +{result.cctvBonus.toFixed(1)}</li>
-                    <li>보안등 {result.summary.securityLight.count}곳 (100m) · +{result.lightBonus.toFixed(1)}</li>
-                    <li>비상벨 {result.summary.safetyBell.count}곳 (100m) · +{result.bellBonus.toFixed(1)}</li>
-                    <li>파출소 {result.summary.police.count}곳 (400m) · +{result.policeBonus.toFixed(1)}</li>
-                    {result.crime && (
-                      <li>
-                        {result.crime.district} 범죄 · <span className={result.crime.penalty > 0 ? 'text-red-600' : ''}>−{result.crime.penalty.toFixed(1)}</span>
-                        <span className="block text-xs text-gray-400">
-                          {result.crime.year}년 강력 {result.crime.violent}건 · 폭력 {result.crime.assault.toLocaleString()}건 (경찰청)
-                        </span>
+                {hits && (
+                  <ul className="mt-2 divide-y divide-gray-200 overflow-hidden rounded-2xl border border-gray-200">
+                    {hits.length === 0 && <li className="p-3 text-gray-400">검색 결과가 없어요</li>}
+                    {hits.map((h) => (
+                      <li key={`${h.lat},${h.lng},${h.label}`}>
+                        <button
+                          className="w-full px-3 py-2.5 text-left hover:bg-gray-100"
+                          onClick={() => {
+                            setDest(h);
+                            setHits(null);
+                            setQuery(h.label);
+                          }}
+                        >
+                          <span className="font-semibold">{h.label}</span>
+                          <span className="block text-xs text-gray-500">{h.address}</span>
+                        </button>
                       </li>
-                    )}
-                    <li>
-                      범죄주의구간 {result.hotspot.grade > 0 ? `${result.hotspot.grade}등급` : '없음'} (50m) ·{' '}
-                      <span className={result.hotspot.penalty > 0 ? 'text-red-600' : ''}>−{result.hotspot.penalty.toFixed(1)}</span>
-                    </li>
+                    ))}
                   </ul>
-                </section>
-                <section className="text-gray-700">
-                  <RealtimeList realtime={result.realtime} />
-                </section>
-              </div>
-            )}
-          </>
-        )}
+                )}
 
-        <div className="mt-4 flex flex-wrap gap-2 border-t pt-3 text-xs text-gray-600">
-          {(Object.keys(LAYER_STYLE) as LayerKey[]).map((k) => (
-            <span key={k} className="flex items-center gap-1">
-              <span className="inline-block h-2.5 w-2.5 rounded-full" style={{ background: LAYER_STYLE[k].color }} />
-              {LAYER_STYLE[k].label}
-            </span>
-          ))}
-        </div>
-        <p className="mt-2 text-xs text-gray-400">{hint}</p>
+                {routeLoading && (
+                  <p className="mt-4 flex items-center gap-2 text-gray-500">
+                    <span className="h-4 w-4 animate-spin rounded-full border-2 border-gray-300 border-t-gray-900" />
+                    경로를 찾고 경로마다 안전점수를 계산하는 중…
+                  </p>
+                )}
+                {routeError && <p className="mt-4 rounded-2xl bg-danger-bg p-3 text-danger-text">{routeError}</p>}
+                {routes && (
+                  <div className="mt-4 space-y-2">
+                    {headline && <h2 className="text-[15px] font-bold">{headline}</h2>}
+                    <p className="text-xs text-gray-500">
+                      {routes.length > 1
+                        ? '최단 경로보다 20% 넘게 돌아가는 길은 빼고, 안전점수 높은 순으로 보여줘요'
+                        : '다른 길은 최단 경로보다 20% 넘게 돌아가거나 거의 같은 길이라 하나만 보여줘요'}
+                    </p>
+                    {ranked!.map(({ r, i, score }, rank) => (
+                      <button
+                        key={i}
+                        onClick={() => setSelected(i)}
+                        className={`w-full rounded-2xl border p-3 text-left transition ${
+                          i === selected ? 'border-gray-900 bg-white shadow-card' : 'border-gray-200 bg-gray-50 hover:bg-gray-100'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2">
+                          <span className="h-3 w-3 shrink-0 rounded-full ring-2 ring-white" style={{ background: ROUTE_COLORS[i % ROUTE_COLORS.length] }} />
+                          <span className={`text-2xl font-bold tabular-nums ${scoreColor(score)}`}>{score}</span>
+                          <span className="text-xs text-gray-400">점</span>
+                          {rank === 0 && <span className="rounded-full bg-lime-300 px-2 py-0.5 text-[11px] font-bold text-lime-900">추천</span>}
+                          {r.isShortest && <span className="rounded-full bg-gray-200 px-2 py-0.5 text-[11px] font-semibold text-gray-700">최단</span>}
+                          <span className="ml-auto text-right text-xs font-semibold text-gray-700">
+                            {km(r.distance)} · {r.minutes}분
+                            {r.extraDistance > 0 && <span className="block font-normal text-gray-400">+{r.extraDistance}m</span>}
+                          </span>
+                        </div>
+                        <p className="mt-1.5 text-xs text-gray-500">
+                          경로 50m 안 CCTV {r.along.cctv} · 보안등 {r.along.securityLight} · 비상벨 {r.along.safetyBell}
+                        </p>
+                        <p className="text-xs text-gray-500">
+                          감시 공백 {r.gapMeters}m · 가장 취약한 지점 {r.weakest.score}점
+                        </p>
+                      </button>
+                    ))}
+
+                    {/* 고른 경로의 구간 색 범례 */}
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 pt-1 text-[11px] text-gray-500">
+                      <span className="font-semibold text-gray-700">구간 색</span>
+                      {SEG_COLORS.map((c) => (
+                        <span key={c.label} className="flex items-center gap-1">
+                          <span className="inline-block h-1.5 w-4 rounded-full" style={{ background: c.color }} />
+                          {c.label}
+                        </span>
+                      ))}
+                    </div>
+
+                    {route && (
+                      <section className="rounded-2xl bg-gray-100 p-3 text-xs text-gray-700">
+                        <h2 className="text-[13px] font-bold text-gray-900">점수 계산</h2>
+                        <div className="mt-1.5 flex justify-between">
+                          <span>경로 지점 평균 (CCTV·보안등·비상벨·파출소)</span>
+                          <span className="font-semibold tabular-nums">{route.staticScore.toFixed(1)}</span>
+                        </div>
+                        <p className="text-gray-500">
+                          └ 자치구 범죄 감점 평균 −{route.crimePenalty.toFixed(1)} 포함 ({route.districts.join('·') || '구 정보 없음'})
+                        </p>
+                        <p className="text-gray-500">
+                          └ 범죄주의구간 감점 평균 −{route.hotspot.penalty.toFixed(1)} 포함 (최고 {route.hotspot.maxGrade}등급
+                          {route.hotspot.highMeters > 0 && ` · 5등급 이상 ${route.hotspot.highMeters}m`})
+                        </p>
+                        <div className="flex justify-between">
+                          <span>감시 공백 ({route.gapMeters}m)</span>
+                          <span className={`tabular-nums ${route.gapPenalty > 0 ? 'font-semibold text-danger-text' : 'text-gray-400'}`}>−{route.gapPenalty.toFixed(1)}</span>
+                        </div>
+                        {hour === null ? <RealtimeList realtime={route.realtime} /> : <HourList p={route.timeline[hour]} hour={hour} />}
+                      </section>
+                    )}
+                  </div>
+                )}
+              </>
+            ) : (
+              <>
+                <p className="mt-4 text-gray-500">지도를 클릭하면 그 지점의 안전점수를 보여줘요</p>
+                {loading && (
+                  <p className="mt-4 flex items-center gap-2 text-gray-500">
+                    <span className="h-4 w-4 animate-spin rounded-full border-2 border-gray-300 border-t-gray-900" />
+                    계산 중…
+                  </p>
+                )}
+                {!loading && result?.realtime && (
+                  <div className="mt-3 space-y-3">
+                    <p className={`text-5xl font-bold tabular-nums ${scoreColor(result.score)}`}>
+                      {result.score}
+                      <span className="text-base font-normal text-gray-400"> / 100</span>
+                    </p>
+                    <section className="rounded-2xl bg-gray-100 p-3">
+                      <h2 className="text-[13px] font-bold">고정 인프라 {result.staticScore}점</h2>
+                      <ul className="mt-1.5 space-y-0.5 text-[13px] text-gray-700">
+                        <li>CCTV {result.summary.cctv.count}곳 (150m) · +{result.cctvBonus.toFixed(1)}</li>
+                        <li>보안등 {result.summary.securityLight.count}곳 (100m) · +{result.lightBonus.toFixed(1)}</li>
+                        <li>비상벨 {result.summary.safetyBell.count}곳 (100m) · +{result.bellBonus.toFixed(1)}</li>
+                        <li>파출소 {result.summary.police.count}곳 (400m) · +{result.policeBonus.toFixed(1)}</li>
+                        {result.crime && (
+                          <li>
+                            {result.crime.district} 범죄 · <span className={result.crime.penalty > 0 ? 'font-semibold text-danger-text' : ''}>−{result.crime.penalty.toFixed(1)}</span>
+                            <span className="block text-xs text-gray-500">
+                              {result.crime.year}년 강력 {result.crime.violent}건 · 폭력 {result.crime.assault.toLocaleString()}건 (경찰청)
+                            </span>
+                          </li>
+                        )}
+                        <li>
+                          범죄주의구간 {result.hotspot.grade > 0 ? `${result.hotspot.grade}등급` : '없음'} (50m) ·{' '}
+                          <span className={result.hotspot.penalty > 0 ? 'font-semibold text-danger-text' : ''}>−{result.hotspot.penalty.toFixed(1)}</span>
+                        </li>
+                      </ul>
+                    </section>
+                    <section className="rounded-2xl bg-gray-100 p-3 text-xs text-gray-700">
+                      <RealtimeList realtime={result.realtime} />
+                    </section>
+                  </div>
+                )}
+              </>
+            )}
+
+            <p className="mt-4 border-t border-gray-200 pt-3 text-[11px] text-gray-400">{hint}</p>
+          </div>
+        )}
       </aside>
     </div>
+  );
+}
+
+// 켜기·끄기 스위치 (팀 FE 레이어 서랍 모양)
+function Switch({ on, onChange, label }: { on: boolean; onChange: () => void; label: string }) {
+  return (
+    <button
+      role="switch"
+      aria-checked={on}
+      aria-label={label}
+      onClick={onChange}
+      className={`relative h-6 w-10 shrink-0 rounded-full transition ${on ? 'bg-ink' : 'bg-gray-300'}`}
+    >
+      <span className={`absolute top-0.5 h-5 w-5 rounded-full shadow transition-all ${on ? 'left-[18px] bg-lime-500' : 'left-0.5 bg-white'}`} />
+    </button>
   );
 }
 
@@ -865,15 +1002,15 @@ function HourList({ p, hour }: { p: HourPenalty; hour: number }) {
   ];
   return (
     <>
-      <h3 className="mt-2 font-semibold text-gray-900">실시간 감점 −{p.total.toFixed(1)} <span className="font-normal text-gray-400">({hourLabel(hour)})</span></h3>
+      <h3 className="mt-2.5 text-[13px] font-bold text-gray-900">실시간 감점 −{p.total.toFixed(1)} <span className="font-normal text-gray-400">({hourLabel(hour)})</span></h3>
       <ul className="mt-1 space-y-1">
         {rows.map((row) => (
           <li key={row.label}>
             <div className="flex justify-between">
               <span>{row.label}</span>
-              <span className={row.v > 0 ? 'text-red-600' : 'text-gray-400'}>−{row.v.toFixed(1)}</span>
+              <span className={row.v > 0 ? 'font-semibold text-danger-text' : 'text-gray-400'}>−{row.v.toFixed(1)}</span>
             </div>
-            <p className="text-xs text-gray-400">{row.note}</p>
+            <p className="text-[11px] text-gray-500">{row.note}</p>
           </li>
         ))}
       </ul>
@@ -884,7 +1021,7 @@ function HourList({ p, hour }: { p: HourPenalty; hour: number }) {
 function RealtimeList({ realtime }: { realtime: Realtime }) {
   return (
     <>
-      <h3 className="mt-2 font-semibold text-gray-900">실시간 감점 −{realtime.totalPenalty.toFixed(1)}</h3>
+      <h3 className="mt-2.5 text-[13px] font-bold text-gray-900">실시간 감점 −{realtime.totalPenalty.toFixed(1)}</h3>
       <ul className="mt-1 space-y-1">
         {REALTIME_ROWS.map(({ key, label }) => {
           const f = realtime[key];
@@ -892,11 +1029,11 @@ function RealtimeList({ realtime }: { realtime: Realtime }) {
             <li key={key}>
               <div className="flex justify-between">
                 <span>{label}</span>
-                <span className={f.penalty > 0 ? 'text-red-600' : 'text-gray-400'}>
+                <span className={f.penalty > 0 ? 'font-semibold text-danger-text' : 'text-gray-400'}>
                   {f.available ? `−${f.penalty.toFixed(1)}` : '자료 없음'}
                 </span>
               </div>
-              <p className="text-xs text-gray-400">{f.note}</p>
+              <p className="text-[11px] text-gray-500">{f.note}</p>
             </li>
           );
         })}

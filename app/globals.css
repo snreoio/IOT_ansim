@@ -1,26 +1,54 @@
 @import "tailwindcss";
 
-:root {
-  --background: #ffffff;
-  --foreground: #171717;
-}
+/*
+ * 디자인 토큰 — 팀 FE(safe-waalk/FE, Wayvi 디자인 시스템) 기준.
+ *   무채색 바탕, 라임은 한 화면에 한 곳만 강조, Pretendard, 자간 -2.5%, 주요 버튼은 검정 pill.
+ * 회색은 푸른 기 없는 무채색으로 바꿔서 기존 gray-* 클래스도 그대로 따라온다.
+ */
+@theme {
+  --font-sans: 'Pretendard Variable', Pretendard, -apple-system, BlinkMacSystemFont, system-ui,
+    'Apple SD Gothic Neo', 'Noto Sans KR', 'Malgun Gothic', sans-serif;
 
-@theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
-}
+  --color-gray-50: #fafafa;
+  --color-gray-100: #f2f2f2;
+  --color-gray-200: #ebebeb;
+  --color-gray-300: #dadada;
+  --color-gray-400: #999999;
+  --color-gray-500: #808080;
+  --color-gray-600: #666666;
+  --color-gray-700: #4d4d4d;
+  --color-gray-800: #333333;
+  --color-gray-900: #1a1a1a;
+  --color-ink: #272727;
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
+  --color-lime-50: #efffbe;
+  --color-lime-300: #d3ff4d;
+  --color-lime-500: #c6ff00;
+  --color-lime-700: #84ad00;
+  --color-lime-900: #425b00;
+
+  --color-safe: #0f9f8a;
+  --color-safe-text: #0b6e60;
+  --color-safe-bg: #e8f7f4;
+  --color-caution: #ff9f0a;
+  --color-caution-text: #8a4b00;
+  --color-caution-bg: #fff5e5;
+  --color-danger: #f37490;
+  --color-danger-text: #b4234a;
+  --color-danger-bg: #fdeef2;
+
+  --shadow-card: 0 4px 16px rgba(26, 26, 26, 0.12);
+  --shadow-float: 0 8px 24px rgba(26, 26, 26, 0.16);
 }
 
 body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  background: #fafafa;
+  color: #1a1a1a;
+  font-family: var(--font-sans);
+  letter-spacing: -0.025em;
+}
+
+/* 시각 슬라이더: 검정 손잡이 */
+input[type='range'].time-range {
+  accent-color: #1a1a1a;
 }
