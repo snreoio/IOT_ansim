@@ -64,6 +64,49 @@ const subscribeMinute = (cb: () => void) => {
   return () => clearInterval(t);
 };
 
+// 화면 테마 (팀 FE 방식): 자동·밝게·어둡게. 고른 값은 브라우저에 저장.
+// 자동이면 기기 설정이 어둡게이거나 밤 19시~아침 6시(한국 시각)면 어둡게 — app/layout.tsx 의 THEME_INIT 과 같은 규칙
+type ThemeMode = 'auto' | 'light' | 'dark';
+const THEME_KEY = 'ansim.theme.v1';
+const THEME_MODES: { key: ThemeMode; label: string }[] = [
+  { key: 'auto', label: '자동' },
+  { key: 'light', label: '밝게' },
+  { key: 'dark', label: '어둡게' },
+];
+const readThemeMode = (): ThemeMode => {
+  try {
+    const v = localStorage.getItem(THEME_KEY);
+    return v === 'light' || v === 'dark' ? v : 'auto';
+  } catch {
+    return 'auto';
+  }
+};
+const subscribeTheme = (cb: () => void) => {
+  window.addEventListener('ansim-theme', cb);
+  window.addEventListener('storage', cb);
+  return () => {
+    window.removeEventListener('ansim-theme', cb);
+    window.removeEventListener('storage', cb);
+  };
+};
+const DARK_QUERY = '(prefers-color-scheme: dark)';
+const subscribeSystemDark = (cb: () => void) => {
+  const m = window.matchMedia(DARK_QUERY);
+  m.addEventListener('change', cb);
+  return () => m.removeEventListener('change', cb);
+};
+const readSystemDark = () => window.matchMedia(DARK_QUERY).matches;
+function saveThemeMode(m: ThemeMode) {
+  try {
+    localStorage.setItem(THEME_KEY, m);
+  } catch {
+    // 저장소가 막혀 있으면 이번 화면에서만 적용
+  }
+  window.dispatchEvent(new Event('ansim-theme'));
+}
+const resolveDark = (mode: ThemeMode, systemDark: boolean, hour: number) =>
+  mode === 'dark' || (mode === 'auto' && (systemDark || hour >= 19 || hour < 6));
+
 // 고른 시각에 가장 점수가 높은 경로 (같으면 짧은 것)
 function bestRouteIndex(rs: RouteResult[], hour: number | null) {
   let best = 0;
@@ -110,7 +153,7 @@ type LayerKey = keyof typeof LAYER_STYLE;
 const LAYER_KEYS = Object.keys(LAYER_STYLE) as LayerKey[];
 
 // 경로마다 고정 색 (고른 경로는 구간 점수 색으로 다시 칠함, 나머지는 이 색 점선)
-const ROUTE_COLORS = ['#272727', '#6e56cf', '#0ea5e9', '#ff7a2f'];
+const ROUTE_COLORS = ['#7a7a7a','#6e56cf', '#0ea5e9', '#ff7a2f'];
 
 const KAKAO_KEY = process.env.NEXT_PUBLIC_KAKAO_MAP_JS_KEY;
 const SEOUL_CITY_HALL: Place ={ lat: 37.5663, lng: 126.9779, label: '서울시청' };
@@ -224,6 +267,16 @@ export default function SafetyMap() {
   const [pointHour, setPointHour] = useState<number | null>(null);
   const [playing, setPlaying] = useState(false);
   const nowHour = useSyncExternalStore(subscribeMinute, kstNowHour, () => null);
+  // 화면 테마: 서버에서 그릴 때는 모르므로(첫 화면은 layout 의 THEME_INIT 이 정함) 브라우저에서만 계산해 <html> 에 반영
+  const themeMode = useSyncExternalStore(subscribeTheme, readThemeMode, () => 'auto' as ThemeMode);
+  const systemDark = useSyncExternalStore(subscribeSystemDark, readSystemDark, () => false);
+  const dark = nowHour === null ? null : resolveDark(themeMode, systemDark, nowHour);
+  useEffect(() => {
+    if (dark === null) return;
+    const t = dark ? 'dark' : 'light';
+    document.documentElement.dataset.theme = t;
+    document.documentElement.style.colorScheme = t;
+  }, [dark]);
   useEffect(() => {
     const t = setTimeout(() => setPointHour(hour), 400);
     return () => clearTimeout(t);
@@ -591,14 +644,14 @@ export default function SafetyMap() {
 
   return (
     <div className="relative h-dvh w-full">
-      <div ref={mapEl} className="h-full w-full" />
+      <div ref={mapEl} className="kakao-map h-full w-full" />
       {crimeImg && (
         // 경로 선·지도 글자가 비쳐 보이도록 곱하기(multiply)로 겹침
         // eslint-disable-next-line @next/next/no-img-element -- 지도 화면에 딱 맞춘 WMS 이미지라 next/image 최적화가 필요 없음
         <img
           src={crimeImg}
           alt=""
-          className={`pointer-events-none absolute inset-0 z-[1] h-full w-full mix-blend-multiply ${crimeOnly ? 'opacity-100' : 'opacity-80'}`}
+          className={`crime-img pointer-events-none absolute inset-0 z-[1] h-full w-full mix-blend-multiply ${crimeOnly ? 'opacity-100' : 'opacity-80'}`}
         />
       )}
 
@@ -625,7 +678,7 @@ export default function SafetyMap() {
             <path d="m2 13.5 10 5.5 10-5.5" />
           </svg>
           레이어
-          <span className="flex h-6 min-w-6 items-center justify-center rounded-full bg-lime-500 px-1.5 text-xs font-bold text-gray-900">
+          <span className="flex h-6 min-w-6 items-center justify-center rounded-full bg-lime-500 px-1.5 text-xs font-bold text-black">
             {layerCount}
           </span>
         </button>
@@ -672,6 +725,20 @@ export default function SafetyMap() {
               </li>
             </ul>
             <p className="mt-1 text-[11px] text-gray-400">{hint}</p>
+            <div className="mt-3 border-t border-gray-200 pt-3">
+              <h3 className="text-[13px] font-bold">화면 테마</h3>
+              <div className="mt-2 flex gap-1.5">
+                {THEME_MODES.map((t) => (
+                  <button key={t.key} onClick={() => saveThemeMode(t.key)} aria-pressed={themeMode === t.key} className={chip(themeMode === t.key)}>
+                    {t.label}
+                  </button>
+                ))}
+              </div>
+              <p className="mt-1.5 text-[11px] leading-snug text-gray-500">
+                {themeMode === 'auto' && '기기 설정을 따르고, 밤 19시~아침 6시(한국 시각)에는 어둡게 보여요. '}
+                지금은 {dark ? '어둡게' : '밝게'} 보여요
+              </p>
+            </div>
           </div>
         )}
 

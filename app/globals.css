@@ -41,14 +41,58 @@
   --shadow-float: 0 8px 24px rgba(26, 26, 26, 0.16);
 }
 
+/*
+ * 야간(어둡게) 테마 — 팀 FE와 같은 방식. <html data-theme="dark">일 때 색 토큰만 바꾼다.
+ * 회색 단계를 뒤집고 흰색 ↔ 검정(ink)을 맞바꿔서, 컴포넌트 클래스는 그대로 두고 화면 전체가 어두워진다.
+ * (검정 pill 버튼은 흰 pill로 뒤집힘)
+ */
+:root[data-theme='dark'] {
+  --color-white: #1c1c1c;
+  --color-ink: #f2f2f2;
+  --color-gray-50: #212121;
+  --color-gray-100: #262626;
+  --color-gray-200: #333333;
+  --color-gray-300: #4d4d4d;
+  --color-gray-400: #8a8a8a;
+  --color-gray-500: #a6a6a6;
+  --color-gray-600: #b3b3b3;
+  --color-gray-700: #d0d0d0;
+  --color-gray-800: #e6e6e6;
+  --color-gray-900: #f2f2f2;
+
+  --color-safe-text: #5fd4c1;
+  --color-safe-bg: #102b27;
+  --color-caution-text: #ffc266;
+  --color-caution-bg: #33240d;
+  --color-danger-text: #ff8fa6;
+  --color-danger-bg: #3a1b23;
+
+  --shadow-card: 0 4px 16px rgba(0, 0, 0, 0.5);
+  --shadow-float: 0 8px 24px rgba(0, 0, 0, 0.6);
+}
+
 body {
-  background: #fafafa;
-  color: #1a1a1a;
+  background: var(--color-gray-50);
+  color: var(--color-gray-900);
   font-family: var(--font-sans);
   letter-spacing: -0.025em;
 }
 
-/* 시각 슬라이더: 검정 손잡이 */
+/* 시각 슬라이더 손잡이: 밝을 때 검정, 어두울 때 흰색 */
 input[type='range'].time-range {
-  accent-color: #1a1a1a;
+  accent-color: var(--color-gray-900);
+}
+
+/* 어두울 때 지도 타일만 어둡게 (경로 선·표식은 그대로 밝게). 카카오 로고는 흰 바탕을 깔아 보이게 */
+[data-theme='dark'] .kakao-map img:not([src*='m_bi']) {
+  filter: brightness(0.62) contrast(1.12) saturate(0.85);
+}
+[data-theme='dark'] .kakao-map img[src*='m_bi'] {
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.85);
+}
+/* 범죄주의구간 이미지: 어두운 지도 위에서는 곱하기 대신 그냥 겹침 */
+[data-theme='dark'] .crime-img {
+  mix-blend-mode: normal;
+  opacity: 0.7;
 }
