@@ -44,17 +44,17 @@ export type Realtime = {
   totalPenalty: number;
 };
 
-// 지금과 1시간 넘게 다른 시각을 물으면(예: "오늘 밤 11:30") 센서 값은 그 시간대의 최근 7일 평균으로 본다
+// 지금과 1시간 넘게 다른 시각을 물으면(예: "오늘 밤 11:30") 센서 값은 그 시간대의 최근 30일 평균으로 본다
 function simulatedHour(now: Date) {
   const simulated = Math.abs(now.getTime() - Date.now()) > 60 * 60_000;
   return simulated ? new Date(now.getTime() + 9 * 3600_000).getUTCHours() : undefined;
 }
 
-const when = (s: NearestSensor) => (s.mode === 'hourly' ? `최근 7일 ${s.hour}시대 평균` : `${s.ageMinutes}분 전`);
+const when = (s: NearestSensor) => (s.mode === 'hourly' ? `최근 30일 ${s.hour}시대 평균` : `${s.ageMinutes}분 전`);
 
 type Reading = { value: number; usualValue: number | null };
 
-// 인적: 그 센서의 하루 평균(최근 7일) 대비 얼마나 한산한지. 기록이 없으면 절대 기준(10분 40명)으로 판단
+// 인적: 그 센서의 하루 평균(최근 30일) 대비 얼마나 한산한지. 기록이 없으면 절대 기준(10분 40명)으로 판단
 function peoplePenalty(s: Reading, nightWeight: number) {
   const emptiness = s.usualValue
     ? clamp01(1 - s.value / s.usualValue)
@@ -146,7 +146,7 @@ export type HourPenalty = {
 /**
  * 시간 슬라이더용: 경로 위 지점들의 0~23시 실시간 감점을 한 번에 계산한다.
  * - 야간: 그 시각(오늘 날짜, 한국 시간 HH:30)의 일몰·심야 여부
- * - 인적·조용함·어두움: 지점마다 가장 가까운 센서의 "그 시간대 최근 7일 평균" (센서가 없는 지점은 0)
+ * - 인적·조용함·어두움: 지점마다 가장 가까운 센서의 "그 시간대 최근 30일 평균" (센서가 없는 지점은 0)
  * - 날씨: 지금 날씨를 모든 시간에 똑같이 적용 (예보가 아니라 실황이라서)
  */
 export async function realtimeTimeline(points: { lat: number; lng: number }[], today = new Date()): Promise<HourPenalty[]> {

@@ -73,13 +73,13 @@ const ROUTE_MODES: { key: RouteMode; label: string }[] = [
 type Scenario = 'NONE' | 'HEAT' | 'RAIN';
 type AlertInfo = { scenario: Scenario; source: string; title: string };
 const SCENARIO_MODE: Record<Scenario, RouteMode> = { NONE: 'safe', HEAT: 'heat', RAIN: 'rain' };
-// 시연 구간: 강남역 → 역삼동 남쪽 (2022년 침수 흔적이 많아 호우 모드에서 경로가 바뀜)
-const DEMO_FROM = { lat: 37.4979, lng: 127.0276, label: '강남역' };
-const DEMO_TO = { lat: 37.4919, lng: 127.033, label: '역삼동 (시연 도착지)' };
+// 시연 구간: 광화문 → 서촌. 폭염이면 그늘 42%→67% 길로, 호우면 침수 이력 240m→160m 길로 추천이 바뀜
+const DEMO_FROM = { lat: 37.5714, lng: 126.9768, label: '광화문' };
+const DEMO_TO = { lat: 37.579, lng: 126.97, label: '서촌 (시연 도착지)' };
 type HourPenalty = { h: number; night: number; people: number; quiet: number; dark: number; weather: number; total: number };
 type SearchHit = Place & { address: string };
 
-// 시각 선택: null = 지금(실시간 측정값), 0~23 = 오늘 그 시각 30분 (센서는 최근 7일 같은 시간대 평균)
+// 시각 선택: null = 지금(실시간 측정값), 0~23 = 오늘 그 시각 30분 (센서는 최근 30일 같은 시간대 평균)
 const kstNowHour = () => new Date(Date.now() + 9 * 3600_000).getUTCHours();
 const hourIso = (h: number) =>
   `${new Date(Date.now() + 9 * 3600_000).toISOString().slice(0, 10)}T${String(h).padStart(2, '0')}:30:00+09:00`;
@@ -610,6 +610,7 @@ export default function SafetyMap() {
     if (!KAKAO_KEY) return;
     let cancelled = false;
     let watchId: number | null = null;
+    let linkScenario = false; // 주소로 경로 모드·시연을 정했으면 실제 경보로 덮어쓰지 않음
     loadKakaoSdk(KAKAO_KEY)
       .then(() => {
         if (cancelled || !mapEl.current) return;
@@ -654,7 +655,7 @@ export default function SafetyMap() {
           .then((a: AlertInfo | null) => {
             if (!a || cancelled) return;
             setRealAlert(a);
-            if (a.scenario !== 'NONE') changeRouteMode(SCENARIO_MODE[a.scenario]);
+            if (a.scenario !== 'NONE' && !linkScenario) changeRouteMode(SCENARIO_MODE[a.scenario]);
           })
           .catch(() => {});
         // 내 위치 파란 점: 권한이 있으면 움직임을 따라감
@@ -675,6 +676,24 @@ export default function SafetyMap() {
         const qTo = parse(q.get('to'), q.get('toName') || '링크로 정한 목적지');
         if (q.get('time') === 'tonight') changeHour(23);
         else if (/^\d{1,2}$/.test(q.get('time') ?? '') && Number(q.get('time')) < 24) changeHour(Number(q.get('time')));
+        // &demo=heat|rain : 시연 모드 경보,  &mode=shortest|safe|heat|rain : 경로 모드 (발표 시연 링크용)
+        const qDemo = ({ none: 'NONE', heat: 'HEAT', rain: 'RAIN' } as const)[q.get('demo') as 'none' | 'heat' | 'rain'];
+        if (qDemo) {
+          linkScenario = true;
+          pickDemoScenario(qDemo);
+        }
+        // &point=위도,경도 : 지점 점수 화면으로 그 지점을 바로 엶
+        const qPoint = parse(q.get('point'), '');
+        if (qPoint) {
+          setMode('point');
+          setPicked({ lat: qPoint.lat, lng: qPoint.lng });
+          map.setCenter(new maps.LatLng(qPoint.lat, qPoint.lng));
+        }
+        const qMode = ROUTE_MODES.find((m) => m.key === q.get('mode'))?.key;
+        if (qMode) {
+          linkScenario = true;
+          changeRouteMode(qMode);
+        }
         if (qTo) {
           setDest(qTo);
           setQuery(qTo.label);
@@ -931,7 +950,7 @@ export default function SafetyMap() {
     RAIN: { title: '호우 · 침수 이력 구간을 피해요', body: '2010~2025년에 물에 잠겼던 곳 근처를 덜 지나는 길을 먼저 보여드려요. 지하차도·지하보도는 피하세요.' },
   };
   const chip = (on: boolean) =>
-    `rounded-full px-3 py-1.5 text-[13px] font-semibold transition ${
+    `rounded-full px-3 py-1.5 text-[13px] font-semibold ${
       on ? 'bg-ink text-white' : 'border border-gray-200 bg-white text-gray-700 hover:bg-gray-100'
     }`;
 
@@ -1191,7 +1210,7 @@ export default function SafetyMap() {
               <div className="flex justify-between text-[10px] text-gray-400">
                 <span>0시</span><span>6시</span><span>12시</span><span>18시</span><span>23시</span>
               </div>
-              {hour !== null && <p className="mt-1 text-[11px] text-gray-500">센서 값은 최근 7일 같은 시간대 평균</p>}
+              {hour !== null && <p className="mt-1 text-[11px] text-gray-500">센서 값은 최근 30일 같은 시간대 평균</p>}
             </div>
 
             {mode === 'route' ? (
@@ -1469,7 +1488,7 @@ export default function SafetyMap() {
                     ))}
                   </div>
                   <div className="grid grid-cols-2 gap-1.5">
-                    <button onClick={startDemoRoute} className={chip(false)}>시연 구간 (강남역)</button>
+                    <button onClick={startDemoRoute} className={chip(false)}>시연 구간 (광화문→서촌)</button>
                     <button
                       onClick={() => {
                         setDemoScenario(null);
@@ -1483,7 +1502,7 @@ export default function SafetyMap() {
                     </button>
                   </div>
                   <p className="text-[11px] leading-snug text-gray-500">
-                    시연 구간은 2022년 침수 흔적이 많은 강남역 일대예요. 호우를 고르면 침수 이력이 적은 길로 추천이 바뀌어요
+                    시연 구간은 광화문→서촌이에요. 폭염을 고르면 그늘 많은 길로, 호우를 고르면 침수 이력이 적은 길로 추천이 바뀌어요
                   </p>
                 </div>
               )}
@@ -1516,7 +1535,7 @@ function Switch({ on, onChange, label }: { on: boolean; onChange: () => void; la
 function HourList({ p, hour }: { p: HourPenalty; hour: number }) {
   const rows = [
     { label: '야간', v: p.night, note: `${hourLabel(hour)} 기준 (해 진 뒤 ×0.6, 23~5시 ×1)` },
-    { label: '인적 (S-DoT 유동인구)', v: p.people, note: `경로를 따라 200m 마다 가까운 센서의 최근 7일 ${hour}시대 평균` },
+    { label: '인적 (S-DoT 유동인구)', v: p.people, note: `경로를 따라 200m 마다 가까운 센서의 최근 30일 ${hour}시대 평균` },
     { label: '조용함 (S-DoT 소음)', v: p.quiet, note: `같은 방식, 소음 ${hour}시대 평균` },
     { label: '어두움 (S-DoT 조도)', v: p.dark, note: `같은 방식, 밝기(lux) ${hour}시대 평균 · 15lux 이상이면 0` },
     { label: '날씨 (기상청)', v: p.weather, note: '지금 실황을 그대로 적용' },

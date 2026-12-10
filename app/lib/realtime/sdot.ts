@@ -110,17 +110,18 @@ const waitAtMost = (p: Promise<void>, ms: number) =>
 export type NearestSensor = {
   serial: string;
   distanceM: number;
-  /** 'live' = 최신 측정값, 'hourly' = 지정한 시각과 같은 시간대의 최근 7일 평균 */
+  /** 'live' = 최신 측정값, 'hourly' = 지정한 시각과 같은 시간대의 최근 30일 평균 */
   mode: 'live' | 'hourly';
   sensedAt: string | null; // live: 측정 시각 (한국 시간)
   ageMinutes: number | null; // live: 측정 후 지난 분
   hour: number | null; // hourly: 몇 시대 평균인지 (0~23)
   value: number;
-  /** 같은 센서의 최근 7일 전체 평균 (하루 평균). 기록이 없으면 null */
+  /** 같은 센서의 최근 30일 전체 평균 (하루 평균). 기록이 없으면 null */
   usualValue: number | null;
 };
 
-const HISTORY_DAYS = 7;
+// 수집이 몇 시간씩 비는 날이 있어 7일로는 빈 시간대(예: 23시)가 생김 → 30일 평균으로 넉넉하게
+const HISTORY_DAYS = 30;
 
 // 어떤 값을 볼지: people = 유동인구 센서의 방문자 수, env = 환경 센서의 소음(dB), illu = 환경 센서의 조도(lux)
 export type SensorValue = 'people' | 'env' | 'illu';
@@ -131,12 +132,12 @@ const valueColumn = (k: SensorValue) =>
 export type HourlySensor = {
   serial: string;
   distanceM: number;
-  usualValue: number | null; // 최근 7일 전체 평균
-  byHour: (number | null)[]; // 0~23시 각 시간대의 최근 7일 평균
+  usualValue: number | null; // 최근 30일 전체 평균
+  byHour: (number | null)[]; // 0~23시 각 시간대의 최근 30일 평균
 };
 
 /**
- * 시간 슬라이더용: 좌표마다 가장 가까운 센서(최근 7일 기록이 있는 것)와 그 센서의 0~23시 시간대별 평균.
+ * 시간 슬라이더용: 좌표마다 가장 가까운 센서(최근 30일 기록이 있는 것)와 그 센서의 0~23시 시간대별 평균.
  * 센서 찾기 1번 + 시간대 평균 1번, 쿼리 두 번으로 끝난다.
  */
 export async function nearestSensorsByHour(
@@ -192,8 +193,8 @@ export async function nearestSensorsByHour(
 /**
  * 여러 좌표 각각의 "값이 있는 가장 가까운 센서"를 쿼리 한 번에 찾는다. kind = 'people' 이면 방문자 수, 'env' 면 소음(dB).
  * - atHour 가 없으면: 최신 측정값 (maxAgeMin 보다 오래된 값은 쓰지 않음)
- * - atHour(0~23, 한국 시간)가 있으면: 그 시간대의 최근 7일 평균 ("오늘 밤 11시 반이라면?" 시뮬레이션)
- * usualValue 는 그 센서의 최근 7일 하루 평균 → 지금(또는 그 시간대)이 평소보다 한산한지 비교에 쓴다.
+ * - atHour(0~23, 한국 시간)가 있으면: 그 시간대의 최근 30일 평균 ("오늘 밤 11시 반이라면?" 시뮬레이션)
+ * usualValue 는 그 센서의 최근 30일 하루 평균 → 지금(또는 그 시간대)이 평소보다 한산한지 비교에 쓴다.
  * 반경 안에 값 있는 센서가 없으면 그 좌표는 null.
  */
 export async function nearestReadings(
