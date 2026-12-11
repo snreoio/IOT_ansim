@@ -15,7 +15,8 @@
     "db:crime": "node --env-file=.env --env-file=.env.local scripts/load-district-crime.mjs",
     "db:crime-grid": "node --env-file=.env --env-file=.env.local scripts/load-crime-grid.mjs",
     "db:lights": "node --env-file=.env --env-file=.env.local scripts/load-security-light-api.mjs",
-    "db:climate": "node --env-file=.env --env-file=.env.local scripts/load-climate.mjs"
+    "db:climate": "node --env-file=.env --env-file=.env.local scripts/load-climate.mjs",
+    "db:sdot-backfill": "node --env-file=.env --env-file=.env.local scripts/backfill-sdot.mjs"
   },
   "dependencies": {
     "next": "16.5.0",

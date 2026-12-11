@@ -26,15 +26,54 @@ async function fetchSeoul<T>(key: string, service: string, from: number, to: num
   return result.row as T[];
 }
 
-/** 최신 S-DoT 값을 받아 sdot_reading 에 넣는다 (이미 있는 값은 건너뜀). */
-export async function collectSdot() {
+// API 는 최신 값부터 1,000행씩 내려주고 약 2주치를 보관한다.
+// 수집할 때 DB 에 있는 마지막 시각까지 거슬러 올라가며 받으므로, 예약 실행이 몇 시간 건너뛰어도 빈 시간대가 생기지 않는다.
+//   유동인구: 1,000행 ≈ 1.5시간 분량,  환경: 1,000행 ≈ 1시간 분량
+const PAGE = 1000;
+const OVERLAP_MIN = 30; // 마지막 기록보다 조금 더 거슬러 받음 (늦게 올라온 값 대비)
+
+async function fetchSince<T extends { SENSING_TIME: string }>(
+  key: string,
+  service: string,
+  since: string | null,
+  maxPages: number,
+): Promise<T[]> {
+  const all: T[] = [];
+  for (let p = 0; p < maxPages; p += 3) {
+    // 3페이지씩 동시에
+    const pages = await Promise.all(
+      [0, 1, 2]
+        .filter((k) => p + k < maxPages)
+        .map((k) => fetchSeoul<T>(key, service, (p + k) * PAGE + 1, (p + k + 1) * PAGE).catch(() => [] as T[])),
+    );
+    const rows = pages.flat();
+    all.push(...rows);
+    if (rows.length === 0) break; // 보관 기간 끝
+    const oldest = rows.reduce((m, r) => (r.SENSING_TIME < m ? r.SENSING_TIME : m), rows[0].SENSING_TIME);
+    if (since && (toTimestamp(oldest) ?? '') <= since) break; // DB 에 있는 시각까지 닿음
+  }
+  return all;
+}
+
+/**
+ * S-DoT 값을 받아 sdot_reading 에 넣는다 (이미 있는 값은 건너뜀).
+ * maxPages: 서비스마다 최대 몇 페이지까지 거슬러 갈지. 예약 실행은 넉넉히, 화면 요청 중 수집은 조금만.
+ */
+export async function collectSdot({ peoplePages = 40, envPages = 80 } = {}) {
   const peopleKey = process.env.SEOUL_OPENAPI_KEY!;
   const envKey = process.env.SEOUL_SDOT_ENV_KEY!;
 
-  const [people, env1, env2] = await Promise.all([
-    fetchSeoul<PeopleRow>(peopleKey, 'sDoTPeople', 1, 1000), // 약 100개 센서 × 10분 → 1시간 반 분량
-    fetchSeoul<EnvRow>(envKey, 'sDoTEnv', 1, 1000), // 약 1,100개 센서 × 1시간 → 최신 1시간 분량
-    fetchSeoul<EnvRow>(envKey, 'sDoTEnv', 1001, 2000),
+  // DB 에 있는 마지막 시각 (종류별) − 여유 30분
+  const [last] = await sql<{ people: string | null; env: string | null }[]>`
+    SELECT
+      to_char(MAX(sensed_at) FILTER (WHERE visitor_count IS NOT NULL) - make_interval(mins => ${OVERLAP_MIN}), 'YYYY-MM-DD HH24:MI:SS') AS people,
+      to_char(MAX(sensed_at) FILTER (WHERE avg_noise IS NOT NULL OR avg_illu IS NOT NULL) - make_interval(mins => ${OVERLAP_MIN}), 'YYYY-MM-DD HH24:MI:SS') AS env
+    FROM sdot_reading
+    WHERE sensed_at > (now() AT TIME ZONE 'Asia/Seoul') - interval '20 days'`;
+
+  const [people, env] = await Promise.all([
+    fetchSince<PeopleRow>(peopleKey, 'sDoTPeople', last?.people ?? null, peoplePages),
+    fetchSince<EnvRow>(envKey, 'sDoTEnv', last?.env ?? null, envPages),
   ]);
 
   const rows = [
@@ -45,7 +84,7 @@ export async function collectSdot() {
       avg_illu: null as number | null,
       visitor_count: num(r.VISITOR_COUNT),
     })),
-    ...[...env1, ...env2].map((r) => ({
+    ...env.map((r) => ({
       serial: r.SERIAL,
       sensed_at: toTimestamp(r.SENSING_TIME),
       avg_noise: num(r.AVG_NOISE),
@@ -71,7 +110,7 @@ export async function collectSdot() {
     received: unique.length,
     inserted,
     latestPeople: latest(people),
-    latestEnv: latest([...env1, ...env2]),
+    latestEnv: latest(env),
   };
 }
 
@@ -95,7 +134,8 @@ export async function ensureFreshSdot(): Promise<void> {
   } catch {
     return;
   }
-  refreshing = collectSdot()
+  // 화면 요청 중에는 최근 몇 시간만 (빈 시간대 채우기는 예약 실행이 맡음)
+  refreshing = collectSdot({ peoplePages: 3, envPages: 3 })
     .then(() => undefined)
     .catch((e) => console.error('on-demand collect error:', e))
     .finally(() => {

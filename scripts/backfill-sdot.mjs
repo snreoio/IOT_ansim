@@ -1,66 +1,64 @@
-// 서울 S-DoT 과거 측정값을 한 번에 받아 sdot_reading 에 넣는다 (API 는 최근 한 달까지 제공, 최신순).
-// 수집기(/api/collect)를 켜기 전 기간을 채워서 "평소 같은 시간대" 비교와 시간대별 그래프에 쓴다.
-// 사용: node --env-file=.env --env-file=.env.local scripts/backfill-sdot.mjs [유동인구 일수=7] [환경 일수=3]
+// S-DoT API 가 보관하는 과거 기록(약 2주)을 모두 받아 sdot_reading 의 빈 시간대를 채운다 (이미 있는 값은 건너뜀).
+// 평소에는 /api/collect 가 마지막 기록부터 거슬러 받으므로 한 번만 돌리면 된다.
+// 사용: npm run db:sdot-backfill
 import postgres from 'postgres';
 
-const PEOPLE_DAYS = Number(process.argv[2] ?? 7);
-const ENV_DAYS = Number(process.argv[3] ?? 3);
-const sql = postgres(process.env.POSTGRES_URL, { ssl: 'require', max: 1, onnotice: () => {} });
-const num = (v) => (v === undefined || String(v).trim() === '' ? null : Number(v));
-// "2026-12-03_11:48:00" → "2026-12-03 11:48:00". 가끔 "2026-12-02_23-08-03" 처럼 시각이 하이픈으로 오는 행도 있음
+const sql = postgres(process.env.POSTGRES_URL, { ssl: 'require', max: 4 });
+const PAGE = 1000;
+const CONCURRENCY = 4;
+
 const toTimestamp = (t) => {
-  const m = String(t).match(/^(\d{4}-\d{2}-\d{2})[_ T](\d{2})[:-](\d{2})[:-](\d{2})/);
+  const m = t?.match(/^(\d{4}-\d{2}-\d{2})[_ T](\d{2})[:-](\d{2})[:-](\d{2})/);
   return m ? `${m[1]} ${m[2]}:${m[3]}:${m[4]}` : null;
 };
+const num = (v) => (v === undefined || v === null || String(v).trim() === '' ? null : Number(v));
 
-async function page(key, service, from) {
-  for (let attempt = 1; attempt <= 3; attempt++) {
+async function fetchPage(key, service, page) {
+  for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      const res = await fetch(`http://openapi.seoul.go.kr:8088/${key}/json/${service}/${from}/${from + 999}/`);
-      const body = await res.json();
-      if (!body[service]) throw new Error(body.RESULT?.MESSAGE ?? `HTTP ${res.status}`);
-      return body[service].row;
-    } catch (e) {
-      if (attempt === 3) throw e;
-      await new Promise((r) => setTimeout(r, 2000 * attempt));
+      const r = await fetch(`http://openapi.seoul.go.kr:8088/${key}/json/${service}/${page * PAGE + 1}/${(page + 1) * PAGE}/`);
+      const b = await r.json();
+      return b[service]?.row ?? [];
+    } catch {
+      await new Promise((res) => setTimeout(res, 1000 * (attempt + 1)));
     }
   }
+  return [];
 }
 
-async function backfill(kind, service, key, days) {
-  const cutoff = new Date(Date.now() + 9 * 3600e3 - days * 86400e3).toISOString().slice(0, 16).replace('T', '_');
-  let from = 1, calls = 0, inserted = 0, oldest = '';
-  for (;;) {
-    const rows = await page(key, service, from);
-    calls++;
-    const recs = rows
-      .filter((r) => r.SENSING_TIME >= cutoff && toTimestamp(r.SENSING_TIME))
-      .map((r) => ({
-        serial: r.SERIAL,
-        sensed_at: toTimestamp(r.SENSING_TIME),
-        avg_noise: kind === 'env' ? num(r.AVG_NOISE) : null,
-        avg_illu: kind === 'env' ? num(r.AVG_INTE_ILLU) : null,
-        visitor_count: kind === 'people' ? num(r.VISITOR_COUNT) : null,
-      }));
-    const unique = [...new Map(recs.map((r) => [`${r.serial}|${r.sensed_at}`, r])).values()];
-    if (unique.length) {
+async function backfill(service, key, toRow) {
+  const first = await (await fetch(`http://openapi.seoul.go.kr:8088/${key}/json/${service}/1/1/`)).json();
+  const total = first[service]?.list_total_count ?? 0;
+  const pages = Math.ceil(total / PAGE);
+  let inserted = 0;
+  for (let p = 0; p < pages; p += CONCURRENCY) {
+    const batch = await Promise.all(
+      Array.from({ length: Math.min(CONCURRENCY, pages - p) }, (_, k) => fetchPage(key, service, p + k)),
+    );
+    const rows = batch.flat().map(toRow).filter((r) => r.sensed_at);
+    const unique = [...new Map(rows.map((r) => [`${r.serial}|${r.sensed_at}`, r])).values()];
+    for (let i = 0; i < unique.length; i += 1000) {
       const res = await sql`
-        INSERT INTO sdot_reading ${sql(unique, 'serial', 'sensed_at', 'avg_noise', 'avg_illu', 'visitor_count')}
+        INSERT INTO sdot_reading ${sql(unique.slice(i, i + 1000), 'serial', 'sensed_at', 'avg_noise', 'avg_illu', 'visitor_count')}
         ON CONFLICT (serial, sensed_at) DO NOTHING`;
       inserted += res.count;
-      oldest = unique.reduce((m, r) => (r.sensed_at < m || !m ? r.sensed_at : m), oldest);
     }
-    if (rows.length < 1000 || rows[rows.length - 1].SENSING_TIME < cutoff) break;
-    from += 1000;
-    if (calls % 20 === 0) console.log(`  ${service}: ${calls}번 호출, 지금까지 ${inserted.toLocaleString()}행, 가장 오래된 ${oldest}`);
+    if ((p / CONCURRENCY) % 10 === 0) console.log(`${service}: ${Math.min(p + CONCURRENCY, pages)}/${pages} 페이지, 새로 넣음 ${inserted.toLocaleString()}`);
   }
-  console.log(`${service}: ${days}일치 → API ${calls}번 호출, 새로 넣은 행 ${inserted.toLocaleString()}, 가장 오래된 ${oldest}`);
+  console.log(`${service} 끝: ${total.toLocaleString()}행 중 새로 넣음 ${inserted.toLocaleString()}`);
 }
 
-try {
-  await backfill('people', 'sDoTPeople', process.env.SEOUL_OPENAPI_KEY, PEOPLE_DAYS);
-  await backfill('env', 'sDoTEnv', process.env.SEOUL_SDOT_ENV_KEY, ENV_DAYS);
-  await sql`ANALYZE sdot_reading`;
-} finally {
-  await sql.end();
-}
+await backfill('sDoTPeople', process.env.SEOUL_OPENAPI_KEY, (r) => ({
+  serial: r.SERIAL, sensed_at: toTimestamp(r.SENSING_TIME), avg_noise: null, avg_illu: null, visitor_count: num(r.VISITOR_COUNT),
+}));
+await backfill('sDoTEnv', process.env.SEOUL_SDOT_ENV_KEY, (r) => ({
+  serial: r.SERIAL, sensed_at: toTimestamp(r.SENSING_TIME), avg_noise: num(r.AVG_NOISE), avg_illu: num(r.AVG_INTE_ILLU), visitor_count: null,
+}));
+
+// 시간대별로 빈 곳이 남았는지 (최근 14일)
+const hours = await sql`
+  SELECT EXTRACT(HOUR FROM sensed_at)::int AS h, COUNT(DISTINCT sensed_at::date)::int AS days
+  FROM sdot_reading WHERE sensed_at > (now() AT TIME ZONE 'Asia/Seoul') - interval '14 days'
+  GROUP BY 1 ORDER BY 1`;
+console.log('최근 14일 시간대별 기록이 있는 날 수:', hours.map((x) => `${x.h}시 ${x.days}일`).join(' · '));
+await sql.end();
